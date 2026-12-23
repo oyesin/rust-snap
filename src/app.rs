@@ -105,7 +105,7 @@ fn finish(mtm: MainThreadMarker, id: u64, result: Result<capture::Frame, String>
     }
 }
 
-pub fn cancel(_: MainThreadMarker) {
+pub fn end_session(_: MainThreadMarker) {
     if let Some(window) = SESSION.with_borrow_mut(Session::reset) {
         window.orderOut(None);
         window.setContentView(None);
@@ -126,7 +126,7 @@ define_class!(
         #[unsafe(method(quit:))]
         fn quit(&self, _: &AnyObject) {
             HOTKEY.take();
-            cancel(self.mtm());
+            end_session(self.mtm());
             NSApplication::sharedApplication(self.mtm()).terminate(None);
         }
     }
@@ -162,7 +162,7 @@ pub fn run() -> Result<(), String> {
         HOTKEY.set(Some(HotKey::register(mtm)?));
         app.run();
         HOTKEY.take();
-        cancel(mtm);
+        end_session(mtm);
         Ok(())
     })
 }

@@ -1,7 +1,9 @@
 mod app;
 mod capture;
+mod geometry;
 mod hotkey;
 mod overlay;
+mod selection;
 
 use std::{fs::File, io::Write, path::Path, process::ExitCode};
 
@@ -9,6 +11,10 @@ struct Screenshot {
     png: Vec<u8>,
     width: usize,
     height: usize,
+}
+
+fn conflict(path: &Path) -> String {
+    format!("{} 已存在，请先移动或重命名该文件", path.display())
 }
 
 fn check_dimensions(expected: (usize, usize), actual: (usize, usize)) -> Result<(), String> {
@@ -29,20 +35,23 @@ fn run() -> Result<(), String> {
         return app::run();
     }
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("screenshot.png");
-    let conflict = || format!("{} 已存在，请先移动或重命名该文件", path.display());
     if path
         .try_exists()
         .map_err(|err| format!("无法检查 {}：{err}", path.display()))?
     {
-        return Err(conflict());
+        return Err(conflict(&path));
     }
     let shot = objc2::rc::autoreleasepool(|_| {
         let image = capture::main_display()?;
         capture::encode(&image)
     })?;
-    let mut file = File::create_new(&path).map_err(|err| {
+    save(&shot, &path)
+}
+
+fn save(shot: &Screenshot, path: &Path) -> Result<(), String> {
+    let mut file = File::create_new(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::AlreadyExists {
-            conflict()
+            conflict(path)
         } else {
             format!("无法创建 {}：{err}", path.display())
         }
@@ -70,7 +79,25 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::check_dimensions;
+    use super::{Screenshot, check_dimensions, save};
+
+    #[test]
+    fn save_refuses_to_replace_an_existing_file() {
+        let path =
+            std::env::temp_dir().join(format!("rust-snap-{}-selection.png", std::process::id()));
+        let mut shot = Screenshot {
+            png: vec![1, 2, 3],
+            width: 1,
+            height: 1,
+        };
+        save(&shot, &path).unwrap();
+        shot.png = vec![4, 5];
+        let result = save(&shot, &path);
+        let contents = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(result.unwrap_err().contains("已存在"));
+        assert_eq!(contents, [1, 2, 3]);
+    }
 
     #[test]
     fn accepts_full_pixel_size() {

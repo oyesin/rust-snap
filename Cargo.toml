@@ -11,7 +11,8 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSEvent", "NSGraphics", "NSGraphicsContext", "NSMenu", "NSMenuItem",
     "NSPanel", "NSResponder", "NSScreen", "NSStatusBar", "NSStatusBarButton",
     "NSStatusItem", "NSView", "NSWindow", "objc2-core-foundation", "NSBitmapImageRep",
-    "NSImageRep", "objc2-core-graphics",
+    "NSImageRep", "objc2-core-graphics", "NSAttributedString", "NSStringDrawing",
+    "NSColor", "NSFont",
 ] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGContext", "CGDirectDisplay", "CGImage", "CGWindow"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSString", "NSEnumerator"] }

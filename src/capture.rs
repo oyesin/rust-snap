@@ -11,13 +11,13 @@ use objc2_core_graphics::{
     CGDisplayCopyDisplayMode, CGDisplayMode, CGImage, CGMainDisplayID,
     CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
 };
-use objc2_foundation::{NSArray, NSDictionary, NSError};
+use objc2_foundation::{NSArray, NSDictionary, NSError, NSPoint, NSRect, NSSize};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
     SCStreamErrorCode, SCStreamErrorDomain,
 };
 
-use crate::{Screenshot, check_dimensions};
+use crate::{Screenshot, check_dimensions, geometry::PixelRect};
 
 const PERMISSION: &str = "缺少屏幕录制权限。请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制（屏幕录制）」中允许启动程序的终端或 IDE，重新打开它后再运行。";
 pub type Frame = CFRetained<CGImage>;
@@ -122,6 +122,23 @@ fn request_image(
         );
     }
     Ok(())
+}
+
+pub fn crop(image: &CGImage, pixels: PixelRect) -> Result<Screenshot, String> {
+    // CGImage 的裁剪原点已在左上角，不再做 AppKit 的 Y 轴转换。
+    let rect = NSRect::new(
+        NSPoint::new(pixels.x as f64, pixels.y as f64),
+        NSSize::new(pixels.width as f64, pixels.height as f64),
+    );
+    let cropped = CGImage::with_image_in_rect(Some(image), rect).ok_or("裁剪选区失败")?;
+    check_dimensions(
+        (pixels.width, pixels.height),
+        (
+            CGImage::width(Some(&cropped)),
+            CGImage::height(Some(&cropped)),
+        ),
+    )?;
+    encode(&cropped)
 }
 
 pub fn encode(image: &CGImage) -> Result<Screenshot, String> {
