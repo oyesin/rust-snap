@@ -153,15 +153,14 @@ impl FrozenView {
         let app = NSApplication::sharedApplication(self.mtm());
         let was_active = app.isActive();
         app.activate();
-        let path = export::choose_path(self.mtm());
+        let result = export::save_from_panel(self.mtm(), shot);
         if !was_active && app.isActive() {
             app.deactivate();
         }
-        let Some(path) = path? else {
-            return Ok(Outcome::KeepOpen);
-        };
-        export::save(shot, &path)?;
-        Ok(Outcome::Done)
+        match result? {
+            export::SaveResult::Cancelled => Ok(Outcome::KeepOpen),
+            export::SaveResult::Saved => Ok(Outcome::Done),
+        }
     }
 
     fn handle(&self, action: Action) {
@@ -520,7 +519,7 @@ mod tests {
                     .unwrap();
                 let path = std::env::temp_dir()
                     .join(format!("rust-snap-{}-export.png", std::process::id()));
-                export::save(shot, &path)?;
+                export::save_no_clobber(shot, &path)?;
                 let file = std::fs::read(&path).unwrap();
                 std::fs::remove_file(path).unwrap();
                 assert_eq!(bytes.to_vec(), file);

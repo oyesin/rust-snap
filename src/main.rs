@@ -9,7 +9,7 @@ mod selection;
 
 use std::{path::Path, process::ExitCode};
 
-use export::{conflict, save};
+use export::{conflict, save_no_clobber};
 
 fn check_dimensions(expected: (usize, usize), actual: (usize, usize)) -> Result<(), String> {
     if expected.0 == 0 || expected.1 == 0 {
@@ -39,7 +39,7 @@ fn run() -> Result<(), String> {
         let image = capture::main_display()?;
         export::encode(&image)
     })?;
-    save(&shot, &path)
+    save_no_clobber(&shot, &path)
 }
 
 fn main() -> ExitCode {
@@ -54,7 +54,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_dimensions, export::Screenshot, save};
+    use super::{check_dimensions, export::Screenshot, save_no_clobber};
 
     #[test]
     fn save_refuses_to_replace_an_existing_file() {
@@ -65,9 +65,9 @@ mod tests {
             width: 1,
             height: 1,
         };
-        save(&shot, &path).unwrap();
+        save_no_clobber(&shot, &path).unwrap();
         shot.png = vec![4, 5];
-        let result = save(&shot, &path);
+        let result = save_no_clobber(&shot, &path);
         let contents = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert!(result.unwrap_err().contains("已存在"));

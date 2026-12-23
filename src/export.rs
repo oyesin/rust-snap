@@ -1,3 +1,5 @@
+mod file;
+
 use std::{
     fs::File,
     io::Write,
@@ -69,7 +71,7 @@ pub fn encode(image: &CGImage) -> Result<Screenshot, String> {
     })
 }
 
-pub fn save(shot: &Screenshot, path: &Path) -> Result<(), String> {
+pub fn save_no_clobber(shot: &Screenshot, path: &Path) -> Result<(), String> {
     let mut file = File::create_new(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::AlreadyExists {
             conflict(path)
@@ -79,13 +81,17 @@ pub fn save(shot: &Screenshot, path: &Path) -> Result<(), String> {
     })?;
     file.write_all(&shot.png)
         .map_err(|err| format!("写入 {} 失败，文件可能不完整：{err}", path.display()))?;
+    report_saved(shot, path);
+    Ok(())
+}
+
+fn report_saved(shot: &Screenshot, path: &Path) {
     println!(
         "{}（宽 {} 像素，高 {} 像素）",
         path.display(),
         shot.width,
         shot.height
     );
-    Ok(())
 }
 
 fn default_name() -> Retained<NSString> {
@@ -97,7 +103,7 @@ fn default_name() -> Retained<NSString> {
     formatter.stringFromDate(&NSDate::date())
 }
 
-pub fn choose_path(mtm: MainThreadMarker) -> Result<Option<PathBuf>, String> {
+fn choose_path(mtm: MainThreadMarker) -> Result<Option<PathBuf>, String> {
     let panel = NSSavePanel::savePanel(mtm);
     // SAFETY: macOS 14+ 提供全局不可变的 PNG 类型。
     panel.setAllowedContentTypes(&NSArray::from_slice(&[unsafe { UTTypePNG }]));
@@ -105,9 +111,6 @@ pub fn choose_path(mtm: MainThreadMarker) -> Result<Option<PathBuf>, String> {
     panel.setCanCreateDirectories(true);
     panel.setExtensionHidden(false);
     panel.setNameFieldStringValue(&default_name());
-    panel.setMessage(Some(ns_string!(
-        "请使用新文件名，RustSnap 不覆盖已有文件。"
-    )));
     let response = panel.runModal();
     if response == NSModalResponseCancel {
         return Ok(None);
@@ -120,6 +123,23 @@ pub fn choose_path(mtm: MainThreadMarker) -> Result<Option<PathBuf>, String> {
         .and_then(|url| url.to_file_path())
         .ok_or("无法读取保存位置")?;
     Ok(Some(path))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveResult {
+    Cancelled,
+    Saved,
+}
+
+pub fn save_from_panel(mtm: MainThreadMarker, shot: &Screenshot) -> Result<SaveResult, String> {
+    // NSSavePanel 已完成同名确认。路径不离开本次调用，重试必须重新选取。
+    let path = choose_path(mtm)?;
+    let result = file::save(path.as_deref(), |file| file.write_all(&shot.png))
+        .map_err(|err| err.to_string())?;
+    if let Some(path) = path {
+        report_saved(shot, &path);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
