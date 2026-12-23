@@ -11,22 +11,26 @@ use crate::{
     renderer,
     selection::{Handle, Selection},
     toolbar::{Action, Toolbar},
+    window_detection::WindowSnapshot,
 };
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained,
-    runtime::AnyObject,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+    rc::Retained, runtime::AnyObject,
 };
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags as Modifiers, NSEventType, NSFont,
     NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSPanel, NSSavePanel,
-    NSScreen, NSScreenSaverWindowLevel, NSStringDrawing, NSView, NSWindowAnimationBehavior,
-    NSWindowCollectionBehavior as Behavior, NSWindowStyleMask,
+    NSScreen, NSScreenSaverWindowLevel, NSStringDrawing, NSTrackingArea, NSTrackingAreaOptions,
+    NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior as Behavior, NSWindowStyleMask,
 };
 use objc2_core_graphics::{CGContext, CGInterpolationQuality};
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 
 struct Frozen {
     image: Frame,
+    windows: WindowSnapshot,
+    hovered_window: Cell<Option<Rect>>,
+    window_press: Cell<Option<Point>>,
     selection: Cell<Selection>,
     editor: RefCell<Editor>,
     preview_base: RefCell<Option<PreviewBase>>,
@@ -35,6 +39,8 @@ struct Frozen {
     export_error: RefCell<Option<String>>,
     save_panel: RefCell<Option<Retained<NSSavePanel>>>,
 }
+
+const WINDOW_DRAG_THRESHOLD: f64 = 4.;
 
 struct PreviewBase {
     selection: PixelRect,
@@ -69,9 +75,12 @@ enum Outcome {
 }
 
 impl Frozen {
-    fn new(image: Frame) -> Self {
+    fn new(image: Frame, windows: WindowSnapshot) -> Self {
         Self {
             image,
+            windows,
+            hovered_window: Cell::default(),
+            window_press: Cell::default(),
             selection: Cell::default(),
             editor: RefCell::default(),
             preview_base: RefCell::default(),
@@ -79,6 +88,54 @@ impl Frozen {
             pressed: Cell::default(),
             export_error: RefCell::default(),
             save_panel: RefCell::default(),
+        }
+    }
+
+    fn update_hover(&self, point: Option<Point>) -> bool {
+        if self.selection.get() != Selection::Empty || self.window_press.get().is_some() {
+            return false;
+        }
+        let hovered = point.and_then(|point| self.windows.hit(point));
+        self.hovered_window.replace(hovered) != hovered
+    }
+
+    fn select_region(&self, event: Pointer, point: Point, map: PixelMapping) {
+        let mut selection = self.selection.get();
+        if event == Pointer::Down {
+            self.update_hover(Some(point));
+            if self.hovered_window.get().is_some() {
+                self.window_press.set(Some(point));
+                return;
+            }
+        }
+        if let Some(anchor) = self.window_press.get() {
+            let distance = (point.x - anchor.x).hypot(point.y - anchor.y);
+            if distance <= WINDOW_DRAG_THRESHOLD {
+                if event == Pointer::Up {
+                    self.window_press.set(None);
+                    if let Some(pixels) = self
+                        .hovered_window
+                        .take()
+                        .and_then(|rect| rect.pixels(map.overlay, map.image))
+                    {
+                        self.selection.set(Selection::Selected(pixels));
+                    }
+                }
+                return;
+            }
+            // 超过阈值后从最初按下处开始框选，回拖也不会变回窗口单击。
+            self.window_press.set(None);
+            self.hovered_window.set(None);
+            selection.down(anchor, map);
+        }
+        match event {
+            Pointer::Down => selection.down(point, map),
+            Pointer::Drag => selection.drag(point, map),
+            Pointer::Up => selection.up(point, map),
+        }
+        self.selection.set(selection);
+        if event == Pointer::Up {
+            self.update_hover(Some(point));
         }
     }
 
@@ -107,10 +164,9 @@ impl Frozen {
             return None;
         }
 
-        let mut selection = self.selection.get();
         let mut editor = self.editor.borrow_mut();
         if editor.locked() {
-            let r = selection.pixels()?;
+            let r = self.selection.get().pixels()?;
             let local = map.local_pixel(point, r);
             match event {
                 Pointer::Down if map.logical_rect(r).contains(point) => editor.begin(local),
@@ -122,12 +178,7 @@ impl Frozen {
                 }
             }
         } else {
-            match event {
-                Pointer::Down => selection.down(point, map),
-                Pointer::Drag => selection.drag(point, map),
-                Pointer::Up => selection.up(point, map),
-            }
-            self.selection.set(selection);
+            self.select_region(event, point, map);
         }
         None
     }
@@ -316,6 +367,19 @@ define_class!(
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) { self.pointer(event, Pointer::Up); }
 
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) { self.hover_at(event.locationInWindow()); }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) { self.hover_at(event.locationInWindow()); }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _: &NSEvent) {
+            if self.ivars().update_hover(None) {
+                self.setNeedsDisplay(true);
+            }
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw(&self, _: NSRect) {
             let Some(context) = NSGraphicsContext::currentContext() else { return };
@@ -326,7 +390,8 @@ define_class!(
             let map = mapping(bounds, &frozen.image);
             let pixels = frozen.selection.get().pixels();
             let preview = pixels.map(|r| map.logical_rect(r));
-            draw_mask(&cg, bounds, preview);
+            let hover = frozen.hovered_window.get();
+            draw_mask(&cg, bounds, preview.or(hover));
             if let (Some(rect), Some(pixels)) = (preview, pixels) {
                 let bar = frozen.toolbar(map);
                 let editor = frozen.editor.borrow();
@@ -337,12 +402,24 @@ define_class!(
                 if let Some(bar) = bar {
                     bar.draw(&cg, |r| view_rect(bounds, r), &editor, frozen.pressed.get());
                 }
+            } else if let Some(rect) = hover {
+                draw_border(&cg, bounds, rect);
             }
         }
     }
 );
 
 impl FrozenView {
+    fn hover_at(&self, point: NSPoint) {
+        let point = self.convertPoint_fromView(point, None);
+        if self
+            .ivars()
+            .update_hover(Some(logical_point(self.bounds(), point)))
+        {
+            self.setNeedsDisplay(true);
+        }
+    }
+
     fn pointer(&self, event: &NSEvent, kind: Pointer) {
         let bounds = self.bounds();
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
@@ -472,13 +549,16 @@ fn draw_mask(cg: &CGContext, bounds: NSRect, selection: Option<Rect>) {
     CGContext::eo_fill_path(Some(cg));
 }
 
-fn draw_selection(cg: &CGContext, bounds: NSRect, rect: Rect, locked: bool) {
+fn draw_border(cg: &CGContext, bounds: NSRect, rect: Rect) {
     let border = view_rect(bounds, rect);
     CGContext::set_rgb_stroke_color(Some(cg), 0., 0., 0., 0.65);
     CGContext::stroke_rect_with_width(Some(cg), border, 3.);
     CGContext::set_rgb_stroke_color(Some(cg), 0.1, 0.8, 1., 1.);
     CGContext::stroke_rect_with_width(Some(cg), border, 1.5);
+}
 
+fn draw_selection(cg: &CGContext, bounds: NSRect, rect: Rect, locked: bool) {
+    draw_border(cg, bounds, rect);
     if locked {
         return;
     }
@@ -624,6 +704,16 @@ define_class!(
 );
 
 impl Panel {
+    pub fn show(&self) {
+        self.makeKeyAndOrderFront(None);
+        if let Some(view) = self
+            .contentView()
+            .and_then(|v| v.downcast::<FrozenView>().ok())
+        {
+            view.hover_at(self.mouseLocationOutsideOfEventStream());
+        }
+    }
+
     pub fn dismiss(&self) {
         let dialog = self
             .contentView()
@@ -663,11 +753,26 @@ pub fn create(
     image: Frame,
     display: Display,
     screen: &NSScreen,
+    windows: WindowSnapshot,
 ) -> Retained<Panel> {
     let bounds = NSRect::new(NSPoint::ZERO, display.frame.size);
-    let view = FrozenView::alloc(mtm).set_ivars(Frozen::new(image));
+    let view = FrozenView::alloc(mtm).set_ivars(Frozen::new(image, windows));
     // SAFETY: 对两个子类调用对应父类的指定初始化方法，窗口生命周期由 Retained 管理。
     let view: Retained<FrozenView> = unsafe { msg_send![super(view), initWithFrame: bounds] };
+    // SAFETY: 跟踪区的 owner 是持有它的视图，userInfo 为空。
+    let tracking = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            bounds,
+            NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::MouseMoved
+                | NSTrackingAreaOptions::ActiveAlways
+                | NSTrackingAreaOptions::InVisibleRect,
+            Some(&view),
+            None,
+        )
+    };
+    view.addTrackingArea(&tracking);
     let panel = Panel::alloc(mtm).set_ivars(display);
     let panel: Retained<Panel> = unsafe {
         msg_send![super(panel),
@@ -679,6 +784,7 @@ pub fn create(
     panel.setHasShadow(false);
     panel.setBecomesKeyOnlyIfNeeded(false);
     panel.setHidesOnDeactivate(false);
+    panel.setAcceptsMouseMovedEvents(true);
     panel.setCollectionBehavior(
         Behavior::CanJoinAllSpaces
             | Behavior::FullScreenAuxiliary
@@ -771,7 +877,10 @@ mod tests {
     };
 
     fn frozen(selection: Selection) -> Frozen {
-        let frame = Frozen::new(four_colors().CGImage().unwrap().into());
+        let frame = Frozen::new(
+            four_colors().CGImage().unwrap().into(),
+            WindowSnapshot::default(),
+        );
         frame.selection.set(selection);
         frame
     }

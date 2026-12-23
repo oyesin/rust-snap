@@ -23,7 +23,7 @@ fn decode(bytes: &[u8]) -> Retained<NSBitmapImageRep> {
 
 fn fixture() -> Frozen {
     let bitmap = decode(include_bytes!("../../tests/fixtures/markers.png"));
-    Frozen::new(bitmap.CGImage().unwrap().into())
+    Frozen::new(bitmap.CGImage().unwrap().into(), WindowSnapshot::default())
 }
 
 fn preview(frame: &Frozen, bounds: NSRect) -> Retained<NSBitmapImageRep> {
@@ -930,7 +930,7 @@ fn redaction_canvas(translucent: bool, sx: f64, sy: f64) -> (Frozen, NSRect, Pix
             unsafe { bitmap.setPixel_atX_y(NonNull::from(&mut pixel).cast(), x, y) };
         }
     }
-    let frame = Frozen::new(bitmap.CGImage().unwrap().into());
+    let frame = Frozen::new(bitmap.CGImage().unwrap().into(), WindowSnapshot::default());
     frame.selection.set(Selection::Selected(ODD_CROP));
     let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(640. / sx, 480. / sy));
     let map = mapping(bounds, &frame.image);
@@ -1276,5 +1276,120 @@ fn pin_owns_flattened_png_after_retina_session_ends() {
         let shot = pinned.unwrap();
         assert_eq!((shot.width, shot.height), (101, 77));
         assert_eq!(shot.png, expected);
+    });
+}
+
+fn window_fixture() -> (Frozen, PixelMapping) {
+    let mut frame = fixture();
+    let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(320., 240.));
+    frame.windows = WindowSnapshot::from_bounds(
+        bounds,
+        mapping(bounds, &frame.image).overlay,
+        [
+            NSRect::new(NSPoint::new(20., 15.), NSSize::new(200., 150.)),
+            NSRect::new(NSPoint::new(125., 70.), NSSize::new(160., 120.)),
+        ],
+    );
+    let map = mapping(bounds, &frame.image);
+    (frame, map)
+}
+
+#[test]
+fn window_preview_commits_a_frozen_crop_and_all_eight_handles_resize_it() {
+    autoreleasepool(|_| {
+        let (frame, map) = window_fixture();
+        let center = Point::new(160., 100.);
+        let rect = map.logical_rect(CROP);
+        assert!(frame.update_hover(Some(center)));
+        assert_eq!(frame.hovered_window.get(), Some(rect));
+        assert!(frame.toolbar(map).is_none());
+        assert!(frame.prepare_export().unwrap().is_none());
+        assert!(frame.update_hover(None));
+
+        let select = || {
+            frame.pointer(Pointer::Down, center, map);
+            assert_eq!(frame.selection.get(), Selection::Empty);
+            frame.pointer(Pointer::Up, Point::new(162., 102.), map);
+            assert_eq!(frame.selection.get(), Selection::Selected(CROP));
+        };
+        select();
+        assert_eq!(frame.hovered_window.get(), None);
+        assert!(!frame.update_hover(Some(Point::new(260., 100.))));
+        assert!(frame.toolbar(map).is_some());
+        let (shot, pixels) = frame.prepare_export().unwrap().unwrap();
+        assert_eq!(pixels, CROP);
+        assert_eq!(shot.png, export::crop(&frame.image, CROP, &[]).unwrap().png);
+
+        for (_, anchor) in Handle::positions(rect) {
+            frame.selection.set(Selection::Empty);
+            select();
+            let (dx, x) = if anchor.x == rect.left {
+                (2., 4)
+            } else if anchor.x == rect.right {
+                (-2., 0)
+            } else {
+                (0., 0)
+            };
+            let (dy, y) = if anchor.y == rect.top {
+                (3., 6)
+            } else if anchor.y == rect.bottom {
+                (-3., 0)
+            } else {
+                (0., 0)
+            };
+            frame.pointer(Pointer::Down, anchor, map);
+            frame.pointer(Pointer::Up, Point::new(anchor.x + dx, anchor.y + dy), map);
+            assert_eq!(
+                frame.selection.get(),
+                Selection::Selected(PixelRect {
+                    x: CROP.x + x,
+                    y: CROP.y + y,
+                    width: CROP.width - (dx.abs() * 2.) as usize,
+                    height: CROP.height - (dy.abs() * 2.) as usize,
+                }),
+                "handle at {anchor:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn window_drag_uses_the_original_anchor_even_after_returning_below_threshold() {
+    autoreleasepool(|_| {
+        let (frame, map) = window_fixture();
+        let start = Point::new(30., 30.);
+        let near = Point::new(32., 31.);
+        frame.pointer(Pointer::Down, start, map);
+        frame.pointer(Pointer::Drag, near, map);
+        assert_eq!(frame.selection.get(), Selection::Empty);
+        frame.pointer(Pointer::Drag, Point::new(45., 50.), map);
+        assert_eq!(frame.hovered_window.get(), None);
+        frame.pointer(Pointer::Up, near, map);
+        assert_eq!(
+            frame.selection.get(),
+            Selection::Selected(PixelRect {
+                x: 60,
+                y: 60,
+                width: 4,
+                height: 2
+            })
+        );
+
+        frame.selection.set(Selection::Empty);
+        let empty = Point::new(5., 5.);
+        frame.pointer(Pointer::Down, empty, map);
+        frame.pointer(Pointer::Up, empty, map);
+        assert_eq!(frame.selection.get(), Selection::Empty);
+        frame.pointer(Pointer::Down, empty, map);
+        frame.pointer(Pointer::Up, Point::new(80., 90.), map);
+        assert_eq!(
+            frame.selection.get(),
+            Selection::Selected(PixelRect {
+                x: 10,
+                y: 10,
+                width: 150,
+                height: 170
+            })
+        );
     });
 }

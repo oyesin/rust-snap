@@ -3,6 +3,7 @@ use crate::{
     display::Display,
     hotkey::HotKey,
     overlay::{self, Panel},
+    window_detection::WindowSnapshot,
 };
 use dispatch2::DispatchQueue;
 use objc2::{
@@ -138,13 +139,14 @@ fn finish(mtm: MainThreadMarker, id: u64, result: Result<capture::Frame, String>
     };
     let result = result.and_then(|image| {
         let screen = display.current_screen(mtm)?;
-        let window = overlay::create(mtm, image, display, &screen);
+        let windows = WindowSnapshot::capture(display);
+        let window = overlay::create(mtm, image, display, &screen, windows);
         display.current_screen(mtm)?;
         Ok(window)
     });
     // AppKit 可能重入，创建及显示窗口时不持有 RefCell 借用。
     match SESSION.with_borrow_mut(|session| session.complete(id, result)) {
-        Ok(Some(window)) => window.makeKeyAndOrderFront(None),
+        Ok(Some(window)) => window.show(),
         Ok(None) => (),
         Err(error) => eprintln!("RustSnap：{error}"),
     }

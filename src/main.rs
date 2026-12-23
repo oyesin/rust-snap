@@ -12,6 +12,7 @@ mod renderer;
 mod selection;
 mod text;
 mod toolbar;
+mod window_detection;
 
 use std::{path::Path, process::ExitCode};
 

@@ -1,6 +1,6 @@
 # RustSnap
 
-面向 macOS 14+ 的截图工具，优先支持 Apple Silicon。使用 Rust、objc2、ScreenCaptureKit 和 AppKit。支持框选、箭头、矩形、椭圆、自由画笔、多行文字、马赛克、黑色遮盖、撤销与重做、复制、保存 PNG 和桌面钉图。应用模式支持在鼠标所在的显示器上截图，每次处理一块屏幕。
+面向 macOS 14+ 的截图工具，优先支持 Apple Silicon。使用 Rust、objc2、ScreenCaptureKit 和 AppKit。支持悬停选窗、手动框选、箭头、矩形、椭圆、自由画笔、多行文字、马赛克、黑色遮盖、撤销与重做、复制、保存 PNG 和桌面钉图。应用模式支持在鼠标所在的显示器上截图，每次处理一块屏幕。
 
 ## 阶段 01 · 单次截图
 
@@ -26,10 +26,14 @@
 
 | 操作 | 效果 |
 | --- | --- |
+| 未建立选区时悬停在应用窗口上 | 高亮鼠标所在位置最前方的可选窗口，范围裁切到当前截图显示器 |
+| 在高亮窗口内单击 | 确定选区，显示八个控制点、像素尺寸和工具栏 |
 | 按住鼠标左键向任意方向拖动 | 框内显示原图，框外保留 40% 黑色遮罩。边框旁实时显示导出的像素宽高 |
 | 松开后拖动框内 | 整体移动选区，到达屏幕边界时停止，像素宽高始终保持不变 |
 | 拖动四角或四边中点 | 调整相应边的位置。拖到对边使宽或高为零后松开，选区清空 |
 | 在框外避开控制点重新拖动 | 重新框选 |
+
+从高亮窗口内按住左键，拖动超过 4 个逻辑点即从按下位置开始框选。桌面空白处可直接拖动。确定选区后，悬停不会改变选区。选窗和框选都裁剪同一张冻结画面，窗口被遮挡的部分保留当时的遮挡效果。
 
 ## 阶段 04 · 复制与保存 PNG
 
@@ -121,6 +125,7 @@
 
 - `app.rs` 在主线程运行 AppKit 事件循环，管理菜单和 `Idle → Capturing → OverlayVisible → Idle`。开始时锁定显示器。显示配置变化时检查目标是否仍有效，按会话编号丢弃过期结果。
 - `display.rs` 使用 AppKit 的全局逻辑坐标匹配鼠标位置与屏幕范围，从 `NSScreenNumber` 读取显示器 ID，并从当前 Core Graphics 显示模式读取像素宽高。屏幕原点可为负值，框选和标注使用目标屏幕局部坐标。
+- `window_detection.rs` 在冻结遮罩显示前调用一次 `CGWindowListCopyWindowInfo`。`OnScreenOnly` 提供 Apple SDK 明确规定的从前到后顺序，包含同一层级内的先后关系。ScreenCaptureKit 的 `SCShareableContent` 提供可采集窗口及其层级，文档未提供同层前后顺序的保证。RustSnap 使用 Quartz 窗口布局命中，继续使用 ScreenCaptureKit 获取整屏原图。窗口布局排除桌面元素、自身窗口、透明窗口和常见系统界面。窗口边界相对于 `CGDisplayBounds` 转成目标屏幕局部逻辑坐标并裁切。悬停只查内存快照，单击确认时才转成 `PixelRect`。鼠标事件由遮罩内的 AppKit 跟踪区接收，沿用现有屏幕录制权限。[CGWindowListCopyWindowInfo](https://developer.apple.com/documentation/coregraphics/cgwindowlistcopywindowinfo(_:_:)) · [OnScreenOnly](https://developer.apple.com/documentation/coregraphics/cgwindowlistoption/optiononscreenonly) · [SCShareableContent](https://developer.apple.com/documentation/screencapturekit/scshareablecontent)
 - `hotkey.rs` 注册、识别并释放指定组合键。
 - `overlay.rs` 按目标屏幕完整逻辑区域创建无边框 NSPanel 和 NSView。将鼠标事件从窗口转换到视图，再把 AppKit 左下原点转换为左上原点。只在输入时将鼠标位置按 X、Y 的实际比例换算为图像像素，再减去选区像素原点。遮罩、边框、控制点、标签和工具栏仅绘制在视图中。
 - `selection.rs` 独立管理空选区、绘制中、已选择、移动中和调整大小中五种状态。选区以原图左上角为原点的整数像素矩形 `PixelRect` 保存。预览和控制点命中测试将它映射回逻辑坐标，标签和裁剪直接读取它。
@@ -135,6 +140,15 @@
 - `clipboard.rs` 将 PNG 数据写入 NSPasteboardItem，准备成功后再更新系统剪贴板。只发布原生 PNG 类型。
 
 ## 验证
+
+### 悬停选窗验收
+
+`cargo test --offline window_` 使用模拟窗口列表和人工图像检查重叠顺序、负坐标、屏幕边界、混合缩放、鼠标拖动阈值、选区确认和八个控制点的像素尺寸。测试期间不采集真实桌面。
+
+1. 打开两个部分重叠的普通窗口。启动 `cargo run -- --app`，按 **Control + Shift + X** 后依次悬停在两个窗口的独占区域和重叠区域，确认重叠处高亮前面的窗口。单击后，在窗口间移动鼠标，检查正式选区保持原位。
+2. 单击选中有一部分被遮挡的后方窗口。分别拖动八个控制点，核对尺寸标签和保存的 PNG，确认遮挡部分仍显示冻结时的前方窗口。再次选窗，检查移动、标注、复制和钉图。
+3. 分别从窗口内、桌面空白处和显示器边缘起拖，确认能手动框选。已钉图时再次唤起截图，检查 RustSnap 自身窗口不会被高亮。按 **Esc** 退出。
+4. 在普通桌面和原生全屏应用中分别唤起。在混合 HiDPI 的双屏布局中，把普通窗口移到屏幕边缘或横跨两屏，分别在两块显示器触发截图，检查高亮只覆盖各自屏幕内可见的窗口范围，尺寸与导出的 PNG 一致。
 
 ### 多显示器验收
 
@@ -208,7 +222,7 @@ cargo clippy --all-targets -- -D warnings
 
 ### 阶段 04 手动验收
 
-1. 运行 `cargo run -- --app`，复制一段可辨认的文字。按 **Control + Shift + X**，未框选时按 Enter 和 **Command + S**，确认没有弹窗。再单击或只沿水平方向拖动，重复上述操作。按 Esc 退出并粘贴，原文字应保留。
+1. 运行 `cargo run -- --app`，复制一段可辨认的文字。按 **Control + Shift + X**，未框选时按 Enter 和 **Command + S**，确认没有弹窗。再单击桌面空白处或只沿水平方向长拖，重复上述操作。按 Esc 退出并粘贴，原文字应保留。
 2. 框选一块四角内容不同的区域，记下尺寸标签。按 Enter，确认遮罩关闭。在 QQ 或微信的输入框粘贴，检查图像内容，无需发送。也可在「预览」中按 **Command + N**，用 **Command + I** 检查像素宽高。确认没有指针、遮罩和控件。
 3. 在有秒表或视频的屏幕上截图，框选后按 **Command + S**。检查默认文件名、键盘输入和目录选择。等待几秒后取消，确认原画面时间、选区位置和标签未变。移动选区，拖动控制点调整尺寸。
 4. 再次按 **Command + S**，在项目外的新目录内换名保存，确认遮罩关闭。执行 `sips -g pixelWidth -g pixelHeight "/实际路径/文件名.png"` 与最新标签对照，并检查画面方向与边缘。

@@ -9,7 +9,7 @@ objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std", "NSApplication", "NSRunningApplication", "NSButton", "NSControl",
     "NSEvent", "NSGraphics", "NSGraphicsContext", "NSMenu", "NSMenuItem",
-    "NSPanel", "NSResponder", "NSScreen", "NSStatusBar", "NSStatusBarButton",
+    "NSPanel", "NSTrackingArea", "NSResponder", "NSScreen", "NSStatusBar", "NSStatusBarButton",
     "NSStatusItem", "NSView", "NSWindow", "objc2-core-foundation", "NSBitmapImageRep",
     "NSImageRep", "objc2-core-graphics", "NSAttributedString", "NSStringDrawing",
     "NSColor", "NSFont", "NSPasteboard", "NSPasteboardItem", "NSSavePanel",
@@ -17,12 +17,12 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSText", "NSTextView", "NSTextContainer", "NSTextStorage", "NSLayoutManager",
     "NSTextInputClient", "NSScrollView",
 ] }
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDirectDisplay", "CGImage", "CGWindow", "CGPath"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDirectDisplay", "CGImage", "CGWindow", "CGWindowLevel", "CGGeometry", "CGPath"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSString", "NSEnumerator", "NSDateFormatter", "NSLocale", "NSFormatter", "NSURL", "NSUndoManager", "NSNotification", "NSValue"] }
 objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["std", "UTCoreTypes"] }
 objc2-screen-capture-kit = { version = "=0.3.2", default-features = false, features = ["std", "SCError", "SCScreenshotManager", "SCShareableContent", "SCStream", "block2", "objc2-core-graphics"] }
 dispatch2 = "0.3.1"
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString"] }
 rustix = { version = "1.1.6", features = ["fs"] }
 getrandom = "0.4"
 
