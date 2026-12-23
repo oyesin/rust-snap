@@ -5,35 +5,104 @@ use objc2_app_kit::{
 use objc2_core_graphics::CGContext;
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 
-use crate::geometry::{Point, Rect, Size};
+use crate::{
+    editor::{
+        Editor, Tool,
+        annotation::{Color, LineWidth},
+    },
+    geometry::{Point, Rect, Size},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    Arrow,
+    Tool(Tool),
+    Color(Color),
+    Width(LineWidth),
     Undo,
+    Redo,
     Cancel,
     Save,
     Copy,
 }
 
-const BUTTONS: [(Action, &str); 5] = [
-    (Action::Arrow, "箭头"),
-    (Action::Undo, "撤销"),
-    (Action::Cancel, "取消"),
-    (Action::Save, "保存"),
-    (Action::Copy, "复制"),
+impl Action {
+    fn width(self) -> f64 {
+        match self {
+            Self::Color(_) => 28.,
+            Self::Width(_) => 32.,
+            _ => 48.,
+        }
+    }
+
+    fn selected(self, editor: &Editor) -> bool {
+        match self {
+            Self::Tool(tool) => editor.tool() == Some(tool),
+            Self::Color(color) => editor.style.color == color,
+            Self::Width(width) => editor.style.width == width,
+            _ => false,
+        }
+    }
+}
+
+type Group = &'static [(Action, &'static str)];
+const GROUPS: [Group; 4] = [
+    &[
+        (Action::Tool(Tool::Arrow), "箭头"),
+        (Action::Tool(Tool::Rectangle), "矩形"),
+        (Action::Tool(Tool::Ellipse), "椭圆"),
+    ],
+    &[
+        (Action::Color(Color::Red), ""),
+        (Action::Color(Color::Yellow), ""),
+        (Action::Color(Color::Green), ""),
+        (Action::Color(Color::Blue), ""),
+        (Action::Color(Color::White), ""),
+        (Action::Color(Color::Black), ""),
+        (Action::Width(LineWidth::Thin), "细"),
+        (Action::Width(LineWidth::Medium), "中"),
+        (Action::Width(LineWidth::Thick), "粗"),
+    ],
+    &[(Action::Undo, "撤销"), (Action::Redo, "重做")],
+    &[
+        (Action::Cancel, "取消"),
+        (Action::Save, "保存"),
+        (Action::Copy, "复制"),
+    ],
 ];
 const GAP: f64 = 10.;
+
+fn row_width(groups: &[Group]) -> f64 {
+    groups
+        .iter()
+        .copied()
+        .flatten()
+        .map(|(action, _)| action.width())
+        .sum()
+}
+
+pub struct Button {
+    pub action: Action,
+    pub rect: Rect,
+    title: &'static str,
+    separator: bool,
+}
 
 #[derive(Clone, Copy)]
 pub struct Toolbar {
     pub rect: Rect,
+    groups_per_row: usize,
 }
 
 impl Toolbar {
     pub fn new(selection: Rect, screen: Size) -> Self {
-        let width = screen.width.min(280.);
-        let height = screen.height.min(40.);
+        // 窄屏在样式组后换行，保留每组内的按钮顺序和足够的点击区域。
+        let (groups_per_row, width, height) = if screen.width < row_width(&GROUPS) * 0.9 {
+            (2, row_width(&GROUPS[..2]), 64.)
+        } else {
+            (4, row_width(&GROUPS), 40.)
+        };
+        let width = screen.width.min(width);
+        let height = screen.height.min(height);
         let left = (selection.right - width).clamp(0., screen.width - width);
         let top = if selection.bottom + GAP + height <= screen.height {
             selection.bottom + GAP
@@ -49,66 +118,142 @@ impl Toolbar {
                 right: left + width,
                 bottom: top + height,
             },
+            groups_per_row,
         }
+    }
+
+    // 统一使用左上原点的逻辑坐标，绘制和命中测试共享分组、换行及缩放。
+    pub fn buttons(self) -> Vec<Button> {
+        let mut buttons = Vec::with_capacity(17);
+        let r = self.rect;
+        let rows = GROUPS.chunks(self.groups_per_row);
+        let height = (r.bottom - r.top) / rows.len() as f64;
+        for (row, groups) in rows.enumerate() {
+            let top = r.top + row as f64 * height;
+            let width = row_width(groups);
+            let mut offset = 0.;
+            let mut left = r.left;
+            for (group, &items) in groups.iter().enumerate() {
+                for (index, &(action, title)) in items.iter().enumerate() {
+                    offset += action.width();
+                    let right = r.left + (r.right - r.left) * (offset / width);
+                    buttons.push(Button {
+                        action,
+                        title,
+                        separator: group > 0 && index == 0,
+                        rect: Rect {
+                            left,
+                            top,
+                            right,
+                            bottom: top + height,
+                        },
+                    });
+                    left = right;
+                }
+            }
+        }
+        buttons
     }
 
     pub fn hit(self, point: Point) -> Option<Action> {
-        let r = self.rect;
-        if !r.contains(point) {
+        if !self.rect.contains(point) {
             return None;
         }
-        let index = ((point.x - r.left) * BUTTONS.len() as f64 / (r.right - r.left)) as usize;
-        Some(BUTTONS[index.min(BUTTONS.len() - 1)].0)
+        self.buttons()
+            .into_iter()
+            .find(|b| b.rect.contains(point))
+            .map(|b| b.action)
+    }
+
+    pub fn draw(
+        self,
+        cg: &CGContext,
+        to_view: impl Fn(Rect) -> NSRect,
+        editor: &Editor,
+        pressed: Option<Action>,
+    ) {
+        CGContext::set_rgb_fill_color(Some(cg), 0.09, 0.10, 0.13, 0.97);
+        fill_rounded(cg, to_view(self.rect), 10.);
+        let font = NSFont::boldSystemFontOfSize(13.);
+        for button in self.buttons() {
+            let action = button.action;
+            let frame = to_view(button.rect);
+            let (x, y) = (frame.origin.x, frame.origin.y);
+            let (width, height) = (frame.size.width, frame.size.height);
+            if button.separator {
+                CGContext::set_rgb_fill_color(Some(cg), 1., 1., 1., 0.25);
+                CGContext::fill_rect(
+                    Some(cg),
+                    NSRect::new(NSPoint::new(x, y + 7.), NSSize::new(1., height - 14.)),
+                );
+            }
+            let disabled = (action == Action::Undo && !editor.can_undo())
+                || (action == Action::Redo && !editor.can_redo());
+            let down = pressed == Some(action) && !disabled;
+            let selected = action.selected(editor);
+            if let Action::Color(color) = action {
+                draw_swatch(cg, frame, color, selected, down);
+                continue;
+            }
+            if selected || down || action == Action::Copy {
+                let (r, g, b) = if down {
+                    (0.23, 0.29, 0.36)
+                } else if selected {
+                    (0.19, 0.36, 0.53)
+                } else {
+                    (0.04, 0.40, 0.78)
+                };
+                CGContext::set_rgb_fill_color(Some(cg), r, g, b, 1.);
+                fill_rounded(
+                    cg,
+                    NSRect::new(
+                        NSPoint::new(x + 4., y + 4.),
+                        NSSize::new(width - 8., height - 8.),
+                    ),
+                    6.,
+                );
+            }
+            let text = NSString::from_str(button.title);
+            let color = if disabled {
+                NSColor::grayColor()
+            } else {
+                NSColor::whiteColor()
+            };
+            // SAFETY: 属性键分别对应 NSFont 和 NSColor，使用当前 NSView 绘图上下文。
+            let attrs = NSDictionary::<NSString, AnyObject>::from_slices(
+                &unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] },
+                &[&*font, &*color],
+            );
+            let size = unsafe { text.sizeWithAttributes(Some(&attrs)) };
+            let origin = NSPoint::new(
+                x + (width - size.width) / 2.,
+                y + (height - size.height) / 2.,
+            );
+            unsafe { text.drawAtPoint_withAttributes(origin, Some(&attrs)) };
+        }
     }
 }
 
-pub fn draw(cg: &CGContext, frame: NSRect, active: bool, can_undo: bool, pressed: Option<Action>) {
-    CGContext::set_rgb_fill_color(Some(cg), 0.09, 0.10, 0.13, 0.97);
-    fill_rounded(cg, frame, 10.);
-    let font = NSFont::boldSystemFontOfSize(13.);
-    let width = frame.size.width / BUTTONS.len() as f64;
-    for (index, (action, title)) in BUTTONS.into_iter().enumerate() {
-        let x = frame.origin.x + index as f64 * width;
-        let y = frame.origin.y;
-        let disabled = action == Action::Undo && !can_undo;
-        let down = pressed == Some(action) && !disabled;
-        let selected = active && action == Action::Arrow;
-        if selected || down || action == Action::Copy {
-            let (r, g, b) = if down {
-                (0.23, 0.29, 0.36)
-            } else if selected {
-                (0.80, 0.15, 0.16)
-            } else {
-                (0.04, 0.40, 0.78)
-            };
-            CGContext::set_rgb_fill_color(Some(cg), r, g, b, 1.);
-            fill_rounded(
-                cg,
-                NSRect::new(
-                    NSPoint::new(x + 4., y + 4.),
-                    NSSize::new(width - 8., frame.size.height - 8.),
-                ),
-                6.,
-            );
-        }
-        let text = NSString::from_str(title);
-        let color = if disabled {
-            NSColor::grayColor()
-        } else {
-            NSColor::whiteColor()
-        };
-        // SAFETY: 属性键分别对应 NSFont 和 NSColor，使用当前 NSView 绘图上下文。
-        let attrs = NSDictionary::<NSString, AnyObject>::from_slices(
-            &unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] },
-            &[&*font, &*color],
-        );
-        let size = unsafe { text.sizeWithAttributes(Some(&attrs)) };
-        let origin = NSPoint::new(
-            x + (width - size.width) / 2.,
-            y + (frame.size.height - size.height) / 2.,
-        );
-        unsafe { text.drawAtPoint_withAttributes(origin, Some(&attrs)) };
-    }
+fn draw_swatch(cg: &CGContext, frame: NSRect, color: Color, selected: bool, down: bool) {
+    let circle = |diameter| {
+        NSRect::new(
+            NSPoint::new(
+                frame.origin.x + (frame.size.width - diameter) / 2.,
+                frame.origin.y + (frame.size.height - diameter) / 2.,
+            ),
+            NSSize::new(diameter, diameter),
+        )
+    };
+    let diameter = (frame.size.width - 8.).min(if down { 12. } else { 16. });
+    let (r, g, b) = color.rgb();
+    CGContext::set_rgb_fill_color(Some(cg), r, g, b, 1.);
+    CGContext::fill_ellipse_in_rect(Some(cg), circle(diameter));
+    CGContext::set_rgb_stroke_color(Some(cg), 1., 1., 1., if selected { 1. } else { 0.4 });
+    CGContext::set_line_width(Some(cg), if selected { 2. } else { 1. });
+    CGContext::stroke_ellipse_in_rect(
+        Some(cg),
+        circle(if selected { diameter + 5. } else { diameter }),
+    );
 }
 
 fn fill_rounded(cg: &CGContext, frame: NSRect, radius: f64) {
@@ -156,5 +301,37 @@ mod tests {
         let inside = layout(0., 0., 640., 480.);
         assert!(inside.top > 0. && inside.bottom < 480.);
         assert!(inside.left >= 0. && inside.right <= 640.);
+    }
+
+    #[test]
+    fn every_button_is_clickable_at_screen_edges_and_after_wrapping() {
+        for (width, height) in [(320., 240.), (512., 320.), (640., 480.), (1440., 900.)] {
+            let screen = Size { width, height };
+            let area = Rect::between(Point::new(0., 0.), Point::new(width, height));
+            for selection in [
+                area,
+                Rect::between(Point::new(0., 0.), Point::new(20., 30.)),
+                Rect::between(
+                    Point::new(width, height),
+                    Point::new(width - 20., height - 30.),
+                ),
+            ] {
+                let bar = Toolbar::new(selection, screen);
+                let buttons = bar.buttons();
+                assert_eq!(buttons.len(), 17);
+                for button in buttons {
+                    let r = button.rect;
+                    assert!(area.contains(Point::new(r.left, r.top)));
+                    assert!(area.contains(Point::new(r.right, r.bottom)));
+                    assert!(r.right - r.left >= 20. && r.bottom - r.top >= 30.);
+                    for point in [
+                        Point::new(r.left + 1., r.top + 1.),
+                        Point::new(r.right - 1., r.bottom - 1.),
+                    ] {
+                        assert_eq!(bar.hit(point), Some(button.action));
+                    }
+                }
+            }
+        }
     }
 }

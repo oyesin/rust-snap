@@ -5,7 +5,11 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-use crate::{capture::Frame, editor::annotation::Annotation, geometry::Point};
+use crate::{
+    capture::Frame,
+    editor::annotation::Annotation,
+    geometry::{Point, Rect},
+};
 
 pub fn composite(cropped: Frame, annotations: &[Annotation]) -> Result<Frame, String> {
     if annotations.is_empty() {
@@ -54,23 +58,45 @@ pub fn draw(
         -target.size.height / height as f64,
     );
     for annotation in annotations {
+        let style = annotation.style();
+        let (r, g, b) = style.color.rgb();
+        let width = style.width.pixels();
+        CGContext::set_rgb_stroke_color(Some(cg), r, g, b, 1.);
+        CGContext::set_line_width(Some(cg), width);
         match annotation {
-            Annotation::Arrow { start, end } => draw_arrow(cg, start, end),
+            Annotation::Arrow { start, end, .. } => {
+                CGContext::set_rgb_fill_color(Some(cg), r, g, b, 1.);
+                draw_arrow(cg, start, end, width);
+            }
+            Annotation::Rectangle { bounds, .. } => {
+                CGContext::stroke_rect(Some(cg), pixel_rect(bounds))
+            }
+            Annotation::Ellipse { bounds, .. } => {
+                CGContext::stroke_ellipse_in_rect(Some(cg), pixel_rect(bounds))
+            }
         }
     }
     CGContext::restore_g_state(Some(cg));
 }
 
-fn draw_arrow(cg: &CGContext, start: Point, end: Point) {
+fn pixel_rect(bounds: Rect) -> NSRect {
+    NSRect::new(
+        NSPoint::new(bounds.left, bounds.top),
+        NSSize::new(bounds.right - bounds.left, bounds.bottom - bounds.top),
+    )
+}
+
+fn draw_arrow(cg: &CGContext, start: Point, end: Point, width: f64) {
     let (dx, dy) = (end.x - start.x, end.y - start.y);
     let length = dx.hypot(dy);
     if length == 0. {
         return;
     }
     let (ux, uy) = (dx / length, dy / length);
-    let head = 18_f64.min(length * 0.55);
+    // 中档保留原有 18 像素箭头和 5 像素箭杆。
+    let head = (8. + 2. * width).min(length * 0.55);
     let wing = head * 0.48;
-    let shaft = 2.5_f64.min(wing * 0.4);
+    let shaft = (width / 2.).min(wing * 0.4);
     // 沿箭头轴和垂线构造一个实心轮廓，尖端正好在 end，短箭头按比例收窄。
     let cg = Some(cg);
     let line = |back: f64, side: f64| {
@@ -89,6 +115,5 @@ fn draw_arrow(cg: &CGContext, start: Point, end: Point) {
     line(head, -shaft);
     line(head, -wing);
     CGContext::close_path(cg);
-    CGContext::set_rgb_fill_color(cg, 1., 0., 0., 1.);
     CGContext::fill_path(cg);
 }

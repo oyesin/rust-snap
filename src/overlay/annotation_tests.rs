@@ -1,6 +1,9 @@
 //! 只使用人工测试图、离屏上下文、内存 NSPasteboardItem 和独立临时目录。
 use super::{tests::rgb, *};
-use crate::editor::annotation::Annotation;
+use crate::editor::{
+    Tool,
+    annotation::{Annotation, Color, LineWidth, StrokeStyle},
+};
 use objc2::{AnyThread, rc::autoreleasepool};
 use objc2_app_kit::{NSBitmapImageRep, NSDeviceRGBColorSpace, NSPasteboardTypePNG};
 use objc2_foundation::NSData;
@@ -42,13 +45,26 @@ fn preview(frame: &Frozen, bounds: NSRect) -> Retained<NSBitmapImageRep> {
 }
 
 fn click(frame: &Frozen, map: PixelMapping, index: usize) -> Action {
-    let r = frame.toolbar(map).unwrap().rect;
-    let at = Point::new(
-        r.left + (index as f64 + 0.5) * (r.right - r.left) / 5.,
-        (r.top + r.bottom) / 2.,
-    );
+    let r = frame.toolbar(map).unwrap().buttons()[index].rect;
+    let at = Point::new((r.left + r.right) / 2., (r.top + r.bottom) / 2.);
     assert_eq!(frame.pointer(Pointer::Down, at, map), None);
     frame.pointer(Pointer::Up, at, map).unwrap()
+}
+
+fn edit(frame: &Frozen, map: PixelMapping, action: Action) {
+    let index = frame
+        .toolbar(map)
+        .unwrap()
+        .buttons()
+        .iter()
+        .position(|b| b.action == action)
+        .unwrap();
+    let clicked = click(frame, map, index);
+    assert_eq!(clicked, action);
+    assert_eq!(
+        frame.perform(clicked, |_| panic!("不应复制"), |_| panic!("不应保存")),
+        Ok(Outcome::KeepOpen)
+    );
 }
 
 fn copy_bytes(frame: &Frozen) -> Vec<u8> {
@@ -91,8 +107,7 @@ fn off_center_markers_match_drag_preview_final_preview_copy_and_saved_png() {
             assert!(frame.toolbar(map).is_none());
             input(Pointer::Up, 440, 330);
             assert_eq!(frame.selection.get(), Selection::Selected(CROP));
-            assert_eq!(click(&frame, map, 0), Action::Arrow);
-            frame.editor.borrow_mut().select_arrow();
+            edit(&frame, map, Action::Tool(Tool::Arrow));
             input(Pointer::Down, 240, 180);
             input(Pointer::Drag, x, y);
             assert!(frame.editor.borrow().annotations().is_empty());
@@ -129,20 +144,29 @@ fn off_center_markers_match_drag_preview_final_preview_copy_and_saved_png() {
             assert_eq!(pixel(15, 5), RED);
             assert_ne!(pixel(160 - 9, 120 - 13), RED);
             assert_ne!(pixel(160 - 15, 120 - 5), RED);
-            for row in 0..300 {
-                for col in 0..400 {
-                    let expected = rgb(&dragging, 40 + col, 30 + row);
-                    assert_eq!(
-                        rgb(&finished, 40 + col, 30 + row),
-                        expected,
-                        "松手 ({col},{row})"
-                    );
-                    assert_eq!(rgb(&copied, col, row), expected, "复制 ({col},{row})");
-                    assert_eq!(rgb(&saved, col, row), expected, "保存 ({col},{row})");
-                }
-            }
+            assert_same_pixels(&dragging, &finished, &copied, &saved);
         }
     });
+}
+
+fn assert_same_pixels(
+    dragging: &NSBitmapImageRep,
+    finished: &NSBitmapImageRep,
+    copied: &NSBitmapImageRep,
+    saved: &NSBitmapImageRep,
+) {
+    for row in 0..300 {
+        for col in 0..400 {
+            let expected = rgb(dragging, 40 + col, 30 + row);
+            assert_eq!(
+                rgb(finished, 40 + col, 30 + row),
+                expected,
+                "松手 ({col},{row})"
+            );
+            assert_eq!(rgb(copied, col, row), expected, "复制 ({col},{row})");
+            assert_eq!(rgb(saved, col, row), expected, "保存 ({col},{row})");
+        }
+    }
 }
 
 fn canvas() -> (Frozen, NSRect, PixelMapping) {
@@ -150,7 +174,7 @@ fn canvas() -> (Frozen, NSRect, PixelMapping) {
     let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(640., 480.));
     let map = mapping(bounds, &frame.image);
     frame.selection.set(Selection::Selected(CROP));
-    frame.editor.borrow_mut().select_arrow();
+    frame.editor.borrow_mut().select_tool(Tool::Arrow);
     (frame, bounds, map)
 }
 
@@ -164,13 +188,13 @@ fn undo_removes_only_the_last_arrow_then_restores_the_original_crop() {
             frame.pointer(Pointer::Down, Point::new(100., y), map);
             frame.pointer(Pointer::Up, Point::new(350., y), map);
             arrows.push(Annotation::Arrow {
+                style: StrokeStyle::default(),
                 start: Point::new(60., y - 30.),
                 end: Point::new(310., y - 30.),
             });
         }
         assert_eq!(frame.editor.borrow().annotations(), arrows);
-        assert_eq!(click(&frame, map, 1), Action::Undo);
-        frame.editor.borrow_mut().undo();
+        edit(&frame, map, Action::Undo);
         assert_eq!(frame.editor.borrow().annotations(), &arrows[..2]);
         let two = decode(&copy_bytes(&frame));
         let visible = preview(&frame, bounds);
@@ -225,6 +249,7 @@ fn locked_selection_ignores_outside_starts_and_short_drags_and_clips_arrow_wings
         assert_eq!(
             frame.editor.borrow().annotations(),
             &[Annotation::Arrow {
+                style: StrokeStyle::default(),
                 start: Point::new(0., 0.),
                 end: Point::new(400., 1.)
             }]
@@ -254,8 +279,20 @@ fn overlaid_toolbar_owns_press_drag_and_release_without_marking_or_moving() {
         });
         frame.selection.set(full);
         for (index, action) in [
-            Action::Arrow,
+            Action::Tool(Tool::Arrow),
+            Action::Tool(Tool::Rectangle),
+            Action::Tool(Tool::Ellipse),
+            Action::Color(Color::Red),
+            Action::Color(Color::Yellow),
+            Action::Color(Color::Green),
+            Action::Color(Color::Blue),
+            Action::Color(Color::White),
+            Action::Color(Color::Black),
+            Action::Width(LineWidth::Thin),
+            Action::Width(LineWidth::Medium),
+            Action::Width(LineWidth::Thick),
             Action::Undo,
+            Action::Redo,
             Action::Cancel,
             Action::Save,
             Action::Copy,
@@ -264,8 +301,8 @@ fn overlaid_toolbar_owns_press_drag_and_release_without_marking_or_moving() {
         .enumerate()
         {
             assert_eq!(click(&frame, map, index), action);
-            if action == Action::Arrow {
-                frame.editor.borrow_mut().select_arrow();
+            if action == Action::Tool(Tool::Arrow) {
+                frame.editor.borrow_mut().select_tool(Tool::Arrow);
             }
         }
         let bar = frame.toolbar(map).unwrap().rect;
@@ -323,16 +360,314 @@ fn fractional_input_uses_rounded_crop_origin_and_final_mouse_up_position() {
                 height: 300
             })
         );
-        frame.editor.borrow_mut().select_arrow();
+        frame.editor.borrow_mut().select_tool(Tool::Arrow);
         frame.pointer(Pointer::Down, Point::new(28.125, 25.25), map);
         frame.pointer(Pointer::Drag, Point::new(80., 100.), map);
         frame.pointer(Pointer::Up, Point::new(130.25, 130.625), map);
         assert_eq!(
             frame.editor.borrow().annotations(),
             &[Annotation::Arrow {
+                style: StrokeStyle::default(),
                 start: Point::new(16.25, 19.5),
                 end: Point::new(220.5, 230.25)
             }]
         );
+    });
+}
+
+#[test]
+fn outline_drag_in_all_four_directions_normalizes_local_pixel_bounds() {
+    autoreleasepool(|_| {
+        let frame = fixture();
+        frame.selection.set(Selection::Selected(CROP));
+        let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(512., 320.));
+        let map = mapping(bounds, &frame.image);
+        let area = Rect {
+            left: 20.,
+            top: 30.,
+            right: 260.,
+            bottom: 210.,
+        };
+        let style = StrokeStyle::default();
+        for (tool, expected) in [
+            (
+                Tool::Rectangle,
+                Annotation::Rectangle {
+                    bounds: area,
+                    style,
+                },
+            ),
+            (
+                Tool::Ellipse,
+                Annotation::Ellipse {
+                    bounds: area,
+                    style,
+                },
+            ),
+        ] {
+            edit(&frame, map, Action::Tool(tool));
+            // 对应原图 (60,60) 到 (300,240)，X 和 Y 比例分别为 1.25 和 1.5。
+            for (x, y) in [(48., 40.), (240., 40.), (48., 160.), (240., 160.)] {
+                let start = Point::new(x, y);
+                let end = Point::new(288. - x, 200. - y);
+                frame.pointer(Pointer::Down, start, map);
+                frame.pointer(Pointer::Drag, end, map);
+                assert_eq!(
+                    frame.editor.borrow().preview().collect::<Vec<_>>(),
+                    [expected]
+                );
+                assert!(frame.editor.borrow().annotations().is_empty());
+                frame.pointer(Pointer::Up, end, map);
+                assert_eq!(frame.editor.borrow().annotations(), [expected]);
+                assert_eq!(frame.selection.get(), Selection::Selected(CROP));
+                edit(&frame, map, Action::Undo);
+            }
+        }
+    });
+}
+
+#[test]
+fn mixed_styles_match_retina_drag_preview_copy_and_saved_png() {
+    autoreleasepool(|_| {
+        let frame = fixture();
+        frame.selection.set(Selection::Selected(CROP));
+        let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(320., 240.));
+        let map = mapping(bounds, &frame.image);
+        let original = decode(&copy_bytes(&frame));
+        let choose = |action| edit(&frame, map, action);
+        let input = |event, x: f64, y: f64| {
+            let at = Point::new((40. + x) / 2., (30. + y) / 2.);
+            assert_eq!(frame.pointer(event, at, map), None);
+        };
+        choose(Action::Color(Color::Red));
+        choose(Action::Width(LineWidth::Thin));
+        assert!(!frame.editor.borrow().locked());
+        choose(Action::Tool(Tool::Arrow));
+        input(Pointer::Down, 30., 60.);
+        input(Pointer::Up, 310., 60.);
+        choose(Action::Tool(Tool::Rectangle));
+        choose(Action::Color(Color::Blue));
+        choose(Action::Width(LineWidth::Thick));
+        input(Pointer::Down, 160., 240.);
+        input(Pointer::Drag, 40., 110.);
+        let rectangle = preview(&frame, bounds);
+        assert_eq!(rgb(&rectangle, 140, 140), [0, 0, 255]);
+        input(Pointer::Up, 40., 110.);
+        choose(Action::Color(Color::Green));
+        choose(Action::Width(LineWidth::Medium));
+        choose(Action::Tool(Tool::Ellipse));
+        input(Pointer::Down, 200., 240.5);
+        input(Pointer::Drag, 360., 110.5);
+        let dragging = preview(&frame, bounds);
+        input(Pointer::Up, 360., 110.5);
+        choose(Action::Color(Color::Black));
+        choose(Action::Width(LineWidth::Thin));
+        let finished = preview(&frame, bounds);
+        let copied = decode(&copy_bytes(&frame));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.png");
+        frame
+            .export(|shot| {
+                export::save_selected(Some(&path), shot)?;
+                Ok(Outcome::Done)
+            })
+            .unwrap();
+        let saved = decode(&std::fs::read(path).unwrap());
+        for png in [&copied, &saved] {
+            assert_eq!((png.pixelsWide(), png.pixelsHigh()), (400, 300));
+        }
+        // 横截面严格检查笔画内外两侧。奇数线宽的中心落在半像素上。
+        for (x, span, color) in [
+            (100, 59..61, RED),
+            (100, 106..114, [0, 0, 255]),
+            (280, 108..113, [0, 255, 0]),
+        ] {
+            for y in span.start - 1..=span.end {
+                let expected = if span.contains(&y) {
+                    color
+                } else {
+                    rgb(&original, x, y)
+                };
+                let actual = rgb(&copied, x, y);
+                // 椭圆在顶点附近仍有少量抗锯齿覆盖。下方预览和 PNG 的比较不设容差。
+                if x == 280 && (y == span.start || y == span.end) {
+                    assert!(
+                        actual
+                            .into_iter()
+                            .zip(expected)
+                            .all(|(a, b)| a.abs_diff(b) <= 3)
+                    );
+                } else {
+                    assert_eq!(actual, expected, "({x},{y})");
+                }
+            }
+        }
+        for (x, y) in [(100, 175), (280, 175), (200, 110)] {
+            assert_eq!(rgb(&copied, x, y), rgb(&original, x, y));
+        }
+        assert_same_pixels(&dragging, &finished, &copied, &saved);
+    });
+}
+
+#[test]
+fn mixed_history_restores_order_and_styles_until_a_new_commit() {
+    autoreleasepool(|_| {
+        let (frame, _, map) = canvas();
+        let choose = |action| edit(&frame, map, action);
+        let begin = |end| {
+            frame.pointer(Pointer::Down, Point::new(80., 90.), map);
+            frame.pointer(Pointer::Drag, end, map);
+        };
+        let end = Point::new(300., 240.);
+        for (tool, color, width) in [
+            (Tool::Arrow, Color::Red, LineWidth::Thin),
+            (Tool::Rectangle, Color::Blue, LineWidth::Thick),
+            (Tool::Ellipse, Color::Green, LineWidth::Medium),
+        ] {
+            choose(Action::Tool(tool));
+            choose(Action::Color(color));
+            choose(Action::Width(width));
+            begin(end);
+            frame.pointer(Pointer::Up, end, map);
+        }
+        let history = frame.editor.borrow().annotations().to_vec();
+        assert_eq!(history.len(), 3);
+        let full = copy_bytes(&frame);
+        for count in (0..3).rev() {
+            choose(Action::Undo);
+            assert_eq!(frame.editor.borrow().annotations(), &history[..count]);
+        }
+        assert!(!frame.editor.borrow().can_undo());
+        assert!(frame.editor.borrow().locked());
+        choose(Action::Undo);
+        choose(Action::Color(Color::Yellow));
+        choose(Action::Width(LineWidth::Thick));
+        for count in 1..=3 {
+            assert!(frame.editor.borrow().can_redo());
+            choose(Action::Redo);
+            assert_eq!(frame.editor.borrow().annotations(), &history[..count]);
+        }
+        assert!(!frame.editor.borrow().can_redo());
+        assert!(copy_bytes(&frame) == full);
+
+        choose(Action::Undo);
+        choose(Action::Undo);
+        // 无面积拖动、放弃草稿、导出已有内容都不应清除重做记录。
+        for flat in [Point::new(80., 200.), Point::new(200., 90.)] {
+            begin(flat);
+            frame.pointer(Pointer::Up, flat, map);
+        }
+        begin(end);
+        frame.editor.borrow_mut().undo();
+        frame.pointer(Pointer::Up, end, map);
+        let _ = copy_bytes(&frame);
+        assert_eq!(frame.editor.borrow().annotations(), &history[..1]);
+        assert!(frame.editor.borrow().can_redo());
+        begin(end);
+        frame.pointer(Pointer::Up, end, map);
+        choose(Action::Redo);
+        let editor = frame.editor.borrow();
+        assert!(!editor.can_redo());
+        assert_eq!(editor.annotations().len(), 2);
+        assert_eq!(editor.annotations()[0], history[0]);
+        assert_eq!(
+            editor.annotations()[1],
+            Annotation::Ellipse {
+                bounds: Rect::between(Point::new(40., 60.), Point::new(260., 210.)),
+                style: StrokeStyle {
+                    color: Color::Yellow,
+                    width: LineWidth::Thick
+                },
+            }
+        );
+    });
+}
+
+#[test]
+fn outlines_clip_at_every_selection_edge_without_filling_the_center() {
+    autoreleasepool(|_| {
+        for tool in [Tool::Rectangle, Tool::Ellipse] {
+            let (frame, bounds, map) = canvas();
+            edit(&frame, map, Action::Tool(tool));
+            edit(&frame, map, Action::Width(LineWidth::Thick));
+            let clean = preview(&frame, bounds);
+            frame.pointer(Pointer::Down, Point::new(40., 30.), map);
+            frame.pointer(Pointer::Drag, Point::new(520., 410.), map);
+            let dragging = preview(&frame, bounds);
+            frame.pointer(Pointer::Up, Point::new(520., 410.), map);
+            let png = decode(&copy_bytes(&frame));
+            assert_eq!((png.pixelsWide(), png.pixelsHigh()), (400, 300));
+            for (x, y) in [(0, 150), (399, 150), (200, 0), (200, 299)] {
+                assert_eq!(rgb(&dragging, 40 + x, 30 + y), RED);
+                assert_eq!(rgb(&png, x, y), RED);
+            }
+            assert_eq!(rgb(&png, 200, 150), rgb(&clean, 240, 180));
+            for x in 35..445 {
+                for y in [29, 330] {
+                    assert_eq!(rgb(&dragging, x, y), rgb(&clean, x, y));
+                }
+            }
+            for y in 25..335 {
+                for x in [39, 440] {
+                    assert_eq!(rgb(&dragging, x, y), rgb(&clean, x, y));
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn palette_exports_all_six_colors_on_the_same_canvas() {
+    autoreleasepool(|_| {
+        let (frame, _, map) = canvas();
+        let palette = [
+            (Color::Red, RED),
+            (Color::Yellow, [255, 255, 0]),
+            (Color::Green, [0, 255, 0]),
+            (Color::Blue, [0, 0, 255]),
+            (Color::White, [255; 3]),
+            (Color::Black, [0; 3]),
+        ];
+        for (i, (color, _)) in palette.iter().enumerate() {
+            edit(&frame, map, Action::Color(*color));
+            let y = 70. + 40. * i as f64;
+            frame.pointer(Pointer::Down, Point::new(80., y), map);
+            frame.pointer(Pointer::Up, Point::new(400., y), map);
+        }
+        let png = decode(&copy_bytes(&frame));
+        for (i, (_, color)) in palette.into_iter().enumerate() {
+            assert_eq!(rgb(&png, 160, 40 + 40 * i as isize), color);
+        }
+    });
+}
+
+#[test]
+fn toolbar_swatches_draw_at_their_click_targets() {
+    autoreleasepool(|_| {
+        let (frame, _, _) = canvas();
+        for scale in [1., 2.] {
+            let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(640. / scale, 480. / scale));
+            let bar = frame.toolbar(mapping(bounds, &frame.image)).unwrap();
+            let bitmap = preview(&frame, bounds);
+            let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap).unwrap();
+            let cg = context.CGContext();
+            CGContext::scale_ctm(Some(&cg), scale, scale);
+            let previous = NSGraphicsContext::currentContext();
+            NSGraphicsContext::setCurrentContext(Some(&context));
+            bar.draw(&cg, |r| view_rect(bounds, r), &frame.editor.borrow(), None);
+            NSGraphicsContext::setCurrentContext(previous.as_deref());
+            for button in bar.buttons() {
+                if let Action::Color(color) = button.action {
+                    let r = button.rect;
+                    let at = Point::new((r.left + r.right) / 2., (r.top + r.bottom) / 2.);
+                    let (red, green, blue) = color.rgb();
+                    assert_eq!(bar.hit(at), Some(button.action));
+                    assert_eq!(
+                        rgb(&bitmap, (at.x * scale) as isize, (at.y * scale) as isize),
+                        [red, green, blue].map(|channel| (channel * 255.) as usize)
+                    );
+                }
+            }
+        }
     });
 }

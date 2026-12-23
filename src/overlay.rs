@@ -8,7 +8,7 @@ use crate::{
     geometry::{PixelMapping, PixelRect, Point, Rect, Size},
     renderer,
     selection::{Handle, Selection},
-    toolbar::{self, Action, Toolbar},
+    toolbar::{Action, Toolbar},
 };
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained,
@@ -46,6 +46,7 @@ fn shortcut(code: u16, flags: Modifiers) -> Option<Action> {
         0x24 | 0x4c if modifiers.is_empty() => Some(Action::Copy),
         0x01 if modifiers == Modifiers::Command => Some(Action::Save), // kVK_ANSI_S
         0x06 if modifiers == Modifiers::Command => Some(Action::Undo), // kVK_ANSI_Z
+        0x06 if modifiers == (Modifiers::Command | Modifiers::Shift) => Some(Action::Redo),
         _ => None,
     }
 }
@@ -127,6 +128,25 @@ impl Frozen {
         }
     }
 
+    fn perform(
+        &self,
+        action: Action,
+        copy: impl FnOnce(&export::Screenshot) -> Result<(), String>,
+        save: impl FnOnce(&export::Screenshot) -> Result<Outcome, String>,
+    ) -> Result<Outcome, String> {
+        match action {
+            Action::Tool(tool) => self.editor.borrow_mut().select_tool(tool),
+            Action::Color(color) => self.editor.borrow_mut().style.color = color,
+            Action::Width(width) => self.editor.borrow_mut().style.width = width,
+            Action::Undo => self.editor.borrow_mut().undo(),
+            Action::Redo => self.editor.borrow_mut().redo(),
+            Action::Cancel => return Ok(Outcome::Done),
+            Action::Copy => return self.export(|shot| copy(shot).map(|()| Outcome::Done)),
+            Action::Save => return self.export(save),
+        }
+        Ok(Outcome::KeepOpen)
+    }
+
     fn export(
         &self,
         write: impl FnOnce(&export::Screenshot) -> Result<Outcome, String>,
@@ -203,13 +223,12 @@ define_class!(
             draw_mask(&cg, bounds, preview);
             if let (Some(rect), Some(pixels)) = (preview, pixels) {
                 let bar = frozen.toolbar(map);
-                let locked = frozen.editor.borrow().locked();
-                let can_undo = !frozen.editor.borrow().annotations().is_empty();
-                draw_selection(&cg, bounds, rect, locked);
+                let editor = frozen.editor.borrow();
+                draw_selection(&cg, bounds, rect, editor.locked());
                 let error = frozen.export_error.borrow().clone();
                 draw_label(&cg, bounds, rect, pixels, error.as_deref(), bar);
                 if let Some(bar) = bar {
-                    toolbar::draw(&cg, view_rect(bounds, bar.rect), locked, can_undo, frozen.pressed.get());
+                    bar.draw(&cg, |r| view_rect(bounds, r), &editor, frozen.pressed.get());
                 }
             }
         }
@@ -254,22 +273,11 @@ impl FrozenView {
     fn handle(&self, action: Action) {
         let mtm = self.mtm();
         self.ivars().export_error.take();
-        let result = match action {
-            Action::Arrow => {
-                self.ivars().editor.borrow_mut().select_arrow();
-                Ok(Outcome::KeepOpen)
-            }
-            Action::Undo => {
-                self.ivars().editor.borrow_mut().undo();
-                Ok(Outcome::KeepOpen)
-            }
-            Action::Cancel => return crate::app::end_session(mtm),
-            Action::Copy => self.ivars().export(|shot| {
-                clipboard::copy(mtm, shot)?;
-                Ok(Outcome::Done)
-            }),
-            Action::Save => self.ivars().export(|shot| self.save(shot)),
-        };
+        let result = self.ivars().perform(
+            action,
+            |shot| clipboard::copy(mtm, shot),
+            |shot| self.save(shot),
+        );
         match result {
             Ok(Outcome::Done) => return crate::app::end_session(mtm),
             Ok(Outcome::KeepOpen) => (),
@@ -409,7 +417,7 @@ define_class!(
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             // Command 组合键会先经过 AppKit 的快捷键分派，可能不会到达 keyDown:。
             if self.isKeyWindow()
-                && let Some(action @ (Action::Save | Action::Undo)) = shortcut(event.keyCode(), event.modifierFlags()) {
+                && let Some(action @ (Action::Save | Action::Undo | Action::Redo)) = shortcut(event.keyCode(), event.modifierFlags()) {
                 self.dispatch(event, action);
                 true
             } else {
@@ -533,7 +541,18 @@ mod tests {
         assert_eq!(shortcut(0x35, none), Some(Action::Cancel));
         assert_eq!(shortcut(0x01, Modifiers::Command), Some(Action::Save));
         assert_eq!(shortcut(0x06, Modifiers::Command), Some(Action::Undo));
-        assert_eq!(shortcut(0x06, Modifiers::Command | Modifiers::Shift), None);
+        assert_eq!(
+            shortcut(0x06, Modifiers::Command | Modifiers::Shift),
+            Some(Action::Redo)
+        );
+        assert_eq!(shortcut(0x06, Modifiers::Shift), None);
+        assert_eq!(
+            shortcut(
+                0x06,
+                Modifiers::Command | Modifiers::Shift | Modifiers::Option
+            ),
+            None
+        );
         assert_eq!(shortcut(0x06, none), None);
         assert_eq!(shortcut(0x01, none), None);
         assert_eq!(shortcut(0x01, Modifiers::Command | Modifiers::Shift), None);
