@@ -9,11 +9,16 @@ use objc2::{
 use objc2_app_kit::{
     NSBackingStoreType, NSBitmapImageRep, NSEvent, NSEventModifierFlags as Modifiers,
     NSFloatingWindowLevel, NSGraphicsContext, NSMenu, NSPanel, NSScreen, NSView,
-    NSWindowAnimationBehavior, NSWindowStyleMask,
+    NSWindowAnimationBehavior, NSWindowCollectionBehavior as Behavior, NSWindowStyleMask,
 };
 use objc2_core_graphics::{CGContext, CGImage};
 use objc2_foundation::{NSData, NSPoint, NSRect, NSSize, ns_string};
 use std::cell::RefCell;
+
+// CanJoinAllApplications 自 macOS 13 起可用，覆盖 RustSnap 支持的 macOS 14+。
+// 两个标志分别让钉图加入所有桌面 Space 和其他应用的全屏 Space。
+const PIN_COLLECTION_BEHAVIOR: Behavior =
+    Behavior::CanJoinAllSpaces.union(Behavior::CanJoinAllApplications);
 
 pub struct PinManager {
     windows: Vec<Retained<PinWindow>>,
@@ -207,6 +212,7 @@ pub fn show(mtm: MainThreadMarker, shot: Screenshot, selection: NSRect) -> Resul
     window.setHidesOnDeactivate(false);
     window.setAnimationBehavior(NSWindowAnimationBehavior::None);
     window.setLevel(NSFloatingWindowLevel);
+    window.setCollectionBehavior(PIN_COLLECTION_BEHAVIOR);
     let menu = NSMenu::new(mtm);
     for (title, action) in [
         (ns_string!("复制图片"), sel!(copyPin:)),
@@ -222,6 +228,7 @@ pub fn show(mtm: MainThreadMarker, shot: Screenshot, selection: NSRect) -> Resul
     unsafe { view.setMenu(Some(&menu)) };
     window.setContentView(Some(&view));
     PinManager::register(&window);
+    // 首次显示只调整窗口顺序，键盘焦点由正常的事件处理决定。
     window.orderFrontRegardless();
     Ok(())
 }
@@ -229,6 +236,20 @@ pub fn show(mtm: MainThreadMarker, shot: Screenshot, selection: NSRect) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_joins_desktop_spaces_and_other_apps_full_screen_spaces() {
+        assert!(PIN_COLLECTION_BEHAVIOR.contains(Behavior::CanJoinAllSpaces));
+        assert!(PIN_COLLECTION_BEHAVIOR.contains(Behavior::CanJoinAllApplications));
+        assert!(!PIN_COLLECTION_BEHAVIOR.intersects(
+            Behavior::MoveToActiveSpace
+                | Behavior::Primary
+                | Behavior::Auxiliary
+                | Behavior::FullScreenPrimary
+                | Behavior::FullScreenAuxiliary
+                | Behavior::FullScreenNone
+        ));
+    }
 
     #[test]
     fn command_w_only_closes_the_key_pin_once() {
