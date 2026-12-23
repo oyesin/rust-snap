@@ -111,6 +111,7 @@ fn request_image(
         let config = SCStreamConfiguration::new();
         config.setWidth(width);
         config.setHeight(height);
+        config.setShowsCursor(false);
         // 枚举超时后，迟到的回调不能再发起新的采集。
         if Instant::now() >= deadline {
             return Err("枚举显示器超时".into());
