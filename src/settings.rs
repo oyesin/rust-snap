@@ -27,8 +27,10 @@ pub fn open(mtm: MainThreadMarker) {
         window.reset();
         window.center();
     }
-    NSApplication::sharedApplication(mtm).activate();
+    // 菜单栏操作时其他应用可能仍处于活动状态，先将设置窗口带到前方。
+    window.orderFrontRegardless();
     window.makeKeyAndOrderFront(None);
+    NSApplication::sharedApplication(mtm).activate();
 }
 
 pub fn close() {
