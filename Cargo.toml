@@ -6,7 +6,15 @@ edition = "2024"
 [dependencies]
 block2 = "0.6.2"
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSBitmapImageRep", "NSImageRep", "objc2-core-graphics"] }
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGDirectDisplay", "CGImage", "CGWindow"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "NSApplication", "NSRunningApplication", "NSButton", "NSControl",
+    "NSEvent", "NSGraphics", "NSGraphicsContext", "NSMenu", "NSMenuItem",
+    "NSPanel", "NSResponder", "NSScreen", "NSStatusBar", "NSStatusBarButton",
+    "NSStatusItem", "NSView", "NSWindow", "objc2-core-foundation", "NSBitmapImageRep",
+    "NSImageRep", "objc2-core-graphics",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGContext", "CGDirectDisplay", "CGImage", "CGWindow"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSString", "NSEnumerator"] }
 objc2-screen-capture-kit = { version = "=0.3.2", default-features = false, features = ["std", "SCError", "SCScreenshotManager", "SCShareableContent", "SCStream", "block2", "objc2-core-graphics"] }
+dispatch2 = "0.3.1"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }

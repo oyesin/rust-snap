@@ -1,11 +1,12 @@
 use std::{
     sync::mpsc::{self, Sender},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use block2::RcBlock;
 use objc2::{AnyThread, rc::autoreleasepool};
 use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+use objc2_core_foundation::{CFRetained, Type};
 use objc2_core_graphics::{
     CGDisplayCopyDisplayMode, CGDisplayMode, CGImage, CGMainDisplayID,
     CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
@@ -19,7 +20,8 @@ use objc2_screen_capture_kit::{
 use crate::{Screenshot, check_dimensions};
 
 const PERMISSION: &str = "缺少屏幕录制权限。请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制（屏幕录制）」中允许启动程序的终端或 IDE，重新打开它后再运行。";
-type Outcome = Result<Screenshot, String>;
+pub type Frame = CFRetained<CGImage>;
+type Outcome = Result<Frame, String>;
 
 pub fn main_display() -> Outcome {
     if !objc2::available!(macos = 14.0) {
@@ -29,22 +31,23 @@ pub fn main_display() -> Outcome {
         return Err(PERMISSION.into());
     }
 
+    let deadline = Instant::now() + Duration::from_secs(30);
     let (tx, rx) = mpsc::channel();
     let callback = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
             autoreleasepool(|_| {
                 // SAFETY: ScreenCaptureKit 保证非空对象在本次回调期间有效。
                 let result = unsafe { callback_value(content, error, "枚举显示器") }
-                    .and_then(|content| request_image(content, tx.clone()));
+                    .and_then(|content| request_image(content, tx.clone(), deadline));
                 if let Err(err) = result {
                     let _ = tx.send(Err(err));
                 }
             });
         },
     );
-    // SAFETY: API 异步持有 block，闭包只捕获拥有所有权的线程安全发送端。
+    // SAFETY: API 异步持有 block，闭包只捕获线程安全的发送端和截止时间。
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&callback) };
-    rx.recv_timeout(Duration::from_secs(30))
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|err| format!("等待截图结果失败：{err}"))?
 }
 
@@ -65,7 +68,11 @@ unsafe fn callback_value<'a, T>(
     unsafe { value.as_ref() }.ok_or_else(|| format!("{stage}未返回结果"))
 }
 
-fn request_image(content: &SCShareableContent, tx: Sender<Outcome>) -> Result<(), String> {
+fn request_image(
+    content: &SCShareableContent,
+    tx: Sender<Outcome>,
+    deadline: Instant,
+) -> Result<(), String> {
     let id = CGMainDisplayID();
     // SAFETY: 只在枚举回调内读取系统返回的 SCDisplay 对象。
     let displays = unsafe { content.displays() };
@@ -83,9 +90,14 @@ fn request_image(content: &SCShareableContent, tx: Sender<Outcome>) -> Result<()
 
     let callback = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
         autoreleasepool(|_| {
-            // SAFETY: 在回调返回之前完成编码，跨线程只传递 Rust 数据。
-            let result = unsafe { callback_value(image, error, "截图") }
-                .and_then(|image| encode(image, (width, height)));
+            // SAFETY: 在回调有效期内 retain 不可变的 CGImage，绑定已实现 Send。
+            let result = unsafe { callback_value(image, error, "截图") }.and_then(|image| {
+                check_dimensions(
+                    (width, height),
+                    (CGImage::width(Some(image)), CGImage::height(Some(image))),
+                )?;
+                Ok(image.retain())
+            });
             let _ = tx.send(result);
         });
     });
@@ -99,6 +111,10 @@ fn request_image(content: &SCShareableContent, tx: Sender<Outcome>) -> Result<()
         let config = SCStreamConfiguration::new();
         config.setWidth(width);
         config.setHeight(height);
+        // 枚举超时后，迟到的回调不能再发起新的采集。
+        if Instant::now() >= deadline {
+            return Err("枚举显示器超时".into());
+        }
         SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
             &filter,
             &config,
@@ -108,10 +124,10 @@ fn request_image(content: &SCShareableContent, tx: Sender<Outcome>) -> Result<()
     Ok(())
 }
 
-fn encode(image: &CGImage, expected: (usize, usize)) -> Outcome {
+pub fn encode(image: &CGImage) -> Result<Screenshot, String> {
     let width = CGImage::width(Some(image));
     let height = CGImage::height(Some(image));
-    check_dimensions(expected, (width, height))?;
+
     let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), image);
     // SAFETY: 位图仅在当前线程使用，空字典采用 PNG 编码默认参数。
     let data = unsafe {

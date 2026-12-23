@@ -1,4 +1,7 @@
+mod app;
 mod capture;
+mod hotkey;
+mod overlay;
 
 use std::{fs::File, io::Write, path::Path, process::ExitCode};
 
@@ -22,6 +25,9 @@ fn check_dimensions(expected: (usize, usize), actual: (usize, usize)) -> Result<
 }
 
 fn run() -> Result<(), String> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--app")) {
+        return app::run();
+    }
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("screenshot.png");
     let conflict = || format!("{} 已存在，请先移动或重命名该文件", path.display());
     if path
@@ -30,7 +36,10 @@ fn run() -> Result<(), String> {
     {
         return Err(conflict());
     }
-    let shot = capture::main_display()?;
+    let shot = objc2::rc::autoreleasepool(|_| {
+        let image = capture::main_display()?;
+        capture::encode(&image)
+    })?;
     let mut file = File::create_new(&path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::AlreadyExists {
             conflict()
