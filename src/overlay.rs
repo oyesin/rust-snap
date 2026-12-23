@@ -1,7 +1,8 @@
-use std::{cell::Cell, path::Path};
+use std::cell::{Cell, RefCell};
 
 use crate::{
-    capture::{self, Frame},
+    capture::Frame,
+    clipboard, export,
     geometry::{PixelMapping, PixelRect, Point, Rect, Size},
     selection::{Handle, Selection},
 };
@@ -10,10 +11,10 @@ use objc2::{
     runtime::AnyObject,
 };
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSFont, NSFontAttributeName,
-    NSForegroundColorAttributeName, NSGraphicsContext, NSPanel, NSScreen, NSScreenSaverWindowLevel,
-    NSStringDrawing, NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior as Behavior,
-    NSWindowStyleMask,
+    NSApplication, NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags as Modifiers, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSPanel, NSScreen,
+    NSScreenSaverWindowLevel, NSStringDrawing, NSView, NSWindowAnimationBehavior,
+    NSWindowCollectionBehavior as Behavior, NSWindowStyleMask,
 };
 use objc2_core_graphics::{CGContext, CGImage, CGInterpolationQuality};
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
@@ -21,7 +22,46 @@ use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 struct Frozen {
     image: Frame,
     selection: Cell<Selection>,
-    save_error: Cell<Option<&'static str>>,
+    export_error: RefCell<Option<String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Copy,
+    Save,
+    Cancel,
+}
+
+fn shortcut(code: u16, flags: Modifiers) -> Option<Action> {
+    let modifiers =
+        flags & (Modifiers::Command | Modifiers::Control | Modifiers::Option | Modifiers::Shift);
+    match code {
+        0x35 => Some(Action::Cancel),
+        0x24 | 0x4c if modifiers.is_empty() => Some(Action::Copy),
+        0x01 if modifiers == Modifiers::Command => Some(Action::Save), // kVK_ANSI_S
+        _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    KeepOpen,
+    Done,
+}
+
+impl Frozen {
+    fn export(
+        &self,
+        write: impl FnOnce(&export::Screenshot) -> Result<Outcome, String>,
+    ) -> Result<Outcome, String> {
+        let Some(pixels) = self.selection.get().pixels() else {
+            return Ok(Outcome::KeepOpen);
+        };
+        // 按键也可能发生在拖动中。模态对话框会接管 mouseUp，固定当前预览以便取消后继续编辑。
+        self.selection.set(Selection::Selected(pixels));
+        let shot = export::crop(&self.image, pixels)?;
+        write(&shot)
+    }
 }
 
 fn mapping(bounds: NSRect, image: &CGImage) -> PixelMapping {
@@ -84,7 +124,8 @@ define_class!(
             draw_mask(&cg, bounds, preview);
             if let (Some(rect), Some(pixels)) = (preview, pixels) {
                 draw_selection(&cg, bounds, rect);
-                draw_label(&cg, bounds, rect, pixels, self.ivars().save_error.get());
+                let error = self.ivars().export_error.borrow().clone();
+                draw_label(&cg, bounds, rect, pixels, error.as_deref());
             }
         }
     }
@@ -101,31 +142,60 @@ impl FrozenView {
             mapping(bounds, &self.ivars().image),
         );
         self.ivars().selection.set(selection);
-        self.ivars().save_error.set(None);
+        self.ivars().export_error.take();
         self.setNeedsDisplay(true);
     }
 
-    fn save_selection(&self) {
-        let Some(pixels) = self.ivars().selection.get().pixels() else {
-            return;
-        };
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("selection.png");
-        // 已有文件时省去 PNG 编码，写入时仍由 create_new 原子地拒绝覆盖。
-        if path.exists() {
-            eprintln!("RustSnap：{}", crate::conflict(&path));
-            self.ivars().save_error.set(Some("selection.png 已存在"));
-            self.setNeedsDisplay(true);
-            return;
+    fn save(&self, shot: &export::Screenshot) -> Result<Outcome, String> {
+        let window = self.window().ok_or("截图窗口已关闭")?;
+        // 屏保层级的非激活面板会挡住保存框。只隐藏窗口，会话继续持有原图和选区。
+        window.orderOut(None);
+        let app = NSApplication::sharedApplication(self.mtm());
+        let was_active = app.isActive();
+        app.activate();
+        let path = export::choose_path(self.mtm());
+        if !was_active && app.isActive() {
+            app.deactivate();
         }
-        match capture::crop(&self.ivars().image, pixels).and_then(|shot| crate::save(&shot, &path))
-        {
-            Ok(()) => crate::app::end_session(self.mtm()),
+        let Some(path) = path? else {
+            return Ok(Outcome::KeepOpen);
+        };
+        export::save(shot, &path)?;
+        Ok(Outcome::Done)
+    }
+
+    fn handle(&self, action: Action) {
+        let mtm = self.mtm();
+        self.ivars().export_error.take();
+        let result = match action {
+            Action::Cancel => return crate::app::end_session(mtm),
+            Action::Copy => self.ivars().export(|shot| {
+                clipboard::copy(mtm, shot)?;
+                Ok(Outcome::Done)
+            }),
+            Action::Save => self.ivars().export(|shot| self.save(shot)),
+        };
+        match result {
+            Ok(Outcome::Done) => return crate::app::end_session(mtm),
+            Ok(Outcome::KeepOpen) => (),
             Err(error) => {
-                eprintln!("RustSnap：{error}");
-                self.ivars().save_error.set(Some("保存失败，请查看终端"));
-                self.setNeedsDisplay(true);
+                let operation = if action == Action::Copy {
+                    "复制"
+                } else {
+                    "保存"
+                };
+                let message = format!("{operation}失败：{error}");
+                eprintln!("RustSnap：{message}");
+                self.ivars().export_error.replace(Some(message));
             }
         }
+        // runModal 允许 AppKit 重入，已从窗口卸载的视图不应重新显示。
+        if let Some(window) = self.window()
+            && !window.isVisible()
+        {
+            window.makeKeyAndOrderFront(None);
+        }
+        self.setNeedsDisplay(true);
     }
 }
 
@@ -221,20 +291,38 @@ define_class!(
             crate::app::end_session(self.mtm());
         }
 
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            // Command 组合键会先经过 AppKit 的快捷键分派，可能不会到达 keyDown:。
+            if self.isKeyWindow() && shortcut(event.keyCode(), event.modifierFlags()) == Some(Action::Save) {
+                self.dispatch(event, Action::Save);
+                true
+            } else {
+                // SAFETY: 将其余快捷键按原签名交由 NSPanel 处理。
+                unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            }
+        }
+
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            match event.keyCode() {
-                0x35 => crate::app::end_session(self.mtm()),
-                0x24 | 0x4c => {
-                    if let Some(view) = self.contentView().and_then(|v| v.downcast::<FrozenView>().ok()) {
-                        view.save_selection();
-                    }
-                }
-                _ => (),
+            if let Some(action) = shortcut(event.keyCode(), event.modifierFlags()) {
+                self.dispatch(event, action);
             }
         }
     }
 );
+
+impl Panel {
+    fn dispatch(&self, event: &NSEvent, action: Action) {
+        if !event.isARepeat()
+            && let Some(view) = self
+                .contentView()
+                .and_then(|v| v.downcast::<FrozenView>().ok())
+        {
+            view.handle(action);
+        }
+    }
+}
 
 pub fn create(mtm: MainThreadMarker, image: Frame) -> Result<Retained<Panel>, String> {
     // screens 首项为菜单栏所在的主显示器，mainScreen 可能跟随键盘焦点。
@@ -254,7 +342,7 @@ pub fn create(mtm: MainThreadMarker, image: Frame) -> Result<Retained<Panel>, St
     let view = FrozenView::alloc(mtm).set_ivars(Frozen {
         image,
         selection: Cell::default(),
-        save_error: Cell::new(None),
+        export_error: RefCell::default(),
     });
     // SAFETY: 对两个子类调用对应父类的指定初始化方法，窗口生命周期由 Retained 管理。
     let view: Retained<FrozenView> = unsafe { msg_send![super(view), initWithFrame: bounds] };
@@ -327,6 +415,127 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_separate_copy_save_and_cancel() {
+        let none = Modifiers::empty();
+        assert_eq!(shortcut(0x24, none), Some(Action::Copy));
+        assert_eq!(shortcut(0x4c, Modifiers::NumericPad), Some(Action::Copy));
+        assert_eq!(shortcut(0x35, none), Some(Action::Cancel));
+        assert_eq!(shortcut(0x01, Modifiers::Command), Some(Action::Save));
+        assert_eq!(shortcut(0x01, none), None);
+        assert_eq!(shortcut(0x01, Modifiers::Command | Modifiers::Shift), None);
+        assert_eq!(shortcut(0x24, Modifiers::Command), None);
+    }
+
+    const REGION: PixelRect = PixelRect {
+        x: 3,
+        y: 1,
+        width: 5,
+        height: 5,
+    };
+
+    fn frozen(selection: Selection) -> Frozen {
+        Frozen {
+            image: four_colors().CGImage().unwrap().into(),
+            selection: Cell::new(selection),
+            export_error: RefCell::default(),
+        }
+    }
+
+    #[test]
+    fn empty_or_invalid_selection_never_invokes_export_destination() {
+        autoreleasepool(|_| {
+            let frame = frozen(Selection::Empty);
+            let forbidden = |_: &export::Screenshot| panic!("不应触发复制或保存");
+            assert_eq!(frame.export(forbidden), Ok(Outcome::KeepOpen));
+            for pixels in [
+                PixelRect { width: 0, ..REGION },
+                PixelRect {
+                    height: 0,
+                    ..REGION
+                },
+                PixelRect {
+                    x: usize::MAX,
+                    ..REGION
+                },
+                PixelRect { y: 4, ..REGION },
+            ] {
+                frame.selection.set(Selection::Selected(pixels));
+                assert!(frame.export(forbidden).is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn cancelled_or_failed_export_keeps_selection_editable_for_retry() {
+        autoreleasepool(|_| {
+            let frame = frozen(Selection::Drawing {
+                anchor: Point::new(3., 1.),
+                rect: Some(REGION),
+            });
+            assert_eq!(
+                frame.export(|_| Ok(Outcome::KeepOpen)),
+                Ok(Outcome::KeepOpen)
+            );
+            assert_eq!(frame.selection.get(), Selection::Selected(REGION));
+            assert!(frame.export(|_| Err("写入失败".into())).is_err());
+            assert_eq!(frame.selection.get(), Selection::Selected(REGION));
+
+            let map = mapping(
+                NSRect::new(NSPoint::ZERO, NSSize::new(10., 8.)),
+                &frame.image,
+            );
+            let mut selection = frame.selection.get();
+            selection.down(Point::new(5., 3.), map);
+            selection.up(Point::new(6., 4.), map);
+            assert_eq!(
+                selection.pixels(),
+                Some(PixelRect {
+                    x: 4,
+                    y: 2,
+                    ..REGION
+                })
+            );
+            selection.down(Point::new(9., 7.), map);
+            selection.up(Point::new(10., 8.), map);
+            frame.selection.set(selection);
+            let result = frame.export(|shot| {
+                assert_eq!((shot.width, shot.height), (6, 6));
+                Ok(Outcome::Done)
+            });
+            assert_eq!(result, Ok(Outcome::Done));
+        });
+    }
+
+    #[test]
+    fn pasteboard_item_and_file_share_the_exact_cropped_png() {
+        autoreleasepool(|_| {
+            let frame = frozen(Selection::Selected(REGION));
+            let result = frame.export(|shot| {
+                // 只构造独立的内存对象，不打开或清空系统剪贴板。
+                let item = clipboard::png_item(shot)?;
+                assert_eq!(item.types().count(), 1);
+                // SAFETY: AppKit 提供的全局 PNG 类型。
+                let bytes = item
+                    .dataForType(unsafe { objc2_app_kit::NSPasteboardTypePNG })
+                    .unwrap();
+                let path = std::env::temp_dir()
+                    .join(format!("rust-snap-{}-export.png", std::process::id()));
+                export::save(shot, &path)?;
+                let file = std::fs::read(&path).unwrap();
+                std::fs::remove_file(path).unwrap();
+                assert_eq!(bytes.to_vec(), file);
+                let png =
+                    NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &bytes).unwrap();
+                assert_eq!((png.pixelsWide(), png.pixelsHigh()), (5, 5));
+                assert_eq!(rgb(&png, 0, 0), RED);
+                assert_eq!(rgb(&png, 4, 4), YELLOW);
+                Ok(Outcome::Done)
+            });
+            assert_eq!(result, Ok(Outcome::Done));
+        });
+    }
+
+    #[test]
     fn mask_keeps_selection_and_darkens_only_the_exterior_by_forty_percent() {
         autoreleasepool(|_| {
             let bitmap = four_colors();
@@ -378,7 +587,7 @@ mod tests {
                 assert_eq!(drawn.size, NSSize::new(4., 1.5));
                 assert_eq!(size_label(pixels), "5 × 3");
 
-                let shot = capture::crop(&image, pixels).unwrap();
+                let shot = export::crop(&image, pixels).unwrap();
                 let png = NSBitmapImageRep::initWithData(
                     NSBitmapImageRep::alloc(),
                     &NSData::with_bytes(&shot.png),
@@ -415,7 +624,7 @@ mod tests {
             assert_eq!(drawn.origin, NSPoint::new(2.4, 1.));
             assert_eq!(drawn.size, NSSize::new(4., 2.5));
             assert_eq!(size_label(pixels), "5 × 5");
-            let shot = capture::crop(&image, pixels).unwrap();
+            let shot = export::crop(&image, pixels).unwrap();
             assert!(shot.png.starts_with(b"\x89PNG\r\n\x1a\n"));
             let png = NSBitmapImageRep::initWithData(
                 NSBitmapImageRep::alloc(),

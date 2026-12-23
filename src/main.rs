@@ -1,21 +1,15 @@
 mod app;
 mod capture;
+mod clipboard;
+mod export;
 mod geometry;
 mod hotkey;
 mod overlay;
 mod selection;
 
-use std::{fs::File, io::Write, path::Path, process::ExitCode};
+use std::{path::Path, process::ExitCode};
 
-struct Screenshot {
-    png: Vec<u8>,
-    width: usize,
-    height: usize,
-}
-
-fn conflict(path: &Path) -> String {
-    format!("{} 已存在，请先移动或重命名该文件", path.display())
-}
+use export::{conflict, save};
 
 fn check_dimensions(expected: (usize, usize), actual: (usize, usize)) -> Result<(), String> {
     if expected.0 == 0 || expected.1 == 0 {
@@ -43,28 +37,9 @@ fn run() -> Result<(), String> {
     }
     let shot = objc2::rc::autoreleasepool(|_| {
         let image = capture::main_display()?;
-        capture::encode(&image)
+        export::encode(&image)
     })?;
     save(&shot, &path)
-}
-
-fn save(shot: &Screenshot, path: &Path) -> Result<(), String> {
-    let mut file = File::create_new(path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::AlreadyExists {
-            conflict(path)
-        } else {
-            format!("无法创建 {}：{err}", path.display())
-        }
-    })?;
-    file.write_all(&shot.png)
-        .map_err(|err| format!("写入 {} 失败，文件可能不完整：{err}", path.display()))?;
-    println!(
-        "{}（宽 {} 像素，高 {} 像素）",
-        path.display(),
-        shot.width,
-        shot.height
-    );
-    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -79,7 +54,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{Screenshot, check_dimensions, save};
+    use super::{check_dimensions, export::Screenshot, save};
 
     #[test]
     fn save_refuses_to_replace_an_existing_file() {
