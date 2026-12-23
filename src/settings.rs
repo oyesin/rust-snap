@@ -11,14 +11,18 @@ use objc2_app_kit::{
     NSTextFieldBezelStyle, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 
 thread_local! {
-    static WINDOW: OnceCell<Retained<SettingsWindow>> = const { OnceCell::new() };
+    static WINDOW: RefCell<Option<Retained<SettingsWindow>>> = const { RefCell::new(None) };
 }
 
 pub fn open(mtm: MainThreadMarker) {
-    let window = WINDOW.with(|window| window.get_or_init(|| SettingsWindow::new(mtm)).clone());
+    let window = WINDOW.with_borrow(Clone::clone).unwrap_or_else(|| {
+        let window = SettingsWindow::new(mtm);
+        WINDOW.set(Some(window.clone()));
+        window
+    });
     if !window.isVisible() {
         window.reset();
         window.center();
@@ -27,9 +31,15 @@ pub fn open(mtm: MainThreadMarker) {
     window.makeKeyAndOrderFront(None);
 }
 
+pub fn close() {
+    if let Some(window) = WINDOW.take() {
+        window.close();
+    }
+}
+
 // Carbon 可先于 AppKit 消费当前全局快捷键。仅在录制框有焦点时用它填写候选值。
 pub fn record_active(shortcut: Shortcut) -> bool {
-    let window = WINDOW.with(|window| window.get().cloned());
+    let window = WINDOW.with_borrow(Clone::clone);
     if let Some(window) = window.filter(|window| window.is_recording()) {
         window.set_candidate(shortcut);
         true

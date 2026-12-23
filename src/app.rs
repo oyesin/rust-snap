@@ -16,8 +16,8 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDidChangeScreenParametersNotification, NSMenu, NSStatusBar,
-    NSVariableStatusItemLength,
+    NSApplicationDidChangeScreenParametersNotification, NSApplicationWillTerminateNotification,
+    NSMenu, NSStatusBar, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject, ns_string};
 use std::cell::RefCell;
@@ -151,7 +151,6 @@ fn initialize_hotkey(mtm: MainThreadMarker) {
         let warning = warnings.join("\n");
         eprintln!("RustSnap：{warning}");
         HOTKEY_WARNING.set(Some(warning));
-        DispatchQueue::main().exec_async(|| settings::open(MainThreadMarker::new().unwrap()));
     }
 }
 
@@ -263,19 +262,35 @@ define_class!(
 
         #[unsafe(method(quit:))]
         fn quit(&self, _: &AnyObject) {
-            HOTKEY.take();
-            end_session(self.mtm());
-            crate::pin::PinManager::close_all();
             NSApplication::sharedApplication(self.mtm()).terminate(None);
+        }
+
+        #[unsafe(method(willTerminate:))]
+        fn will_terminate(&self, _: &NSNotification) {
+            shutdown(self.mtm());
         }
     }
 );
+
+// terminate: 通常直接结束进程，不能只依靠 run 返回后的清理。
+fn shutdown(mtm: MainThreadMarker) {
+    HOTKEY.take();
+    // 先使在途采集失效，迟到的回调无法再创建遮罩。
+    end_session(mtm);
+    crate::pin::PinManager::close_all();
+    settings::close();
+    PREFERENCES.take();
+    HOTKEY_WARNING.take();
+}
 
 pub fn run() -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("AppKit 必须在主线程启动")?;
     autoreleasepool(|_| {
         let app = NSApplication::sharedApplication(mtm);
-        if !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory) {
+        // LSUIElement 已让打包版本处于 Accessory 模式，只有开发入口需要切换。
+        if app.activationPolicy() != NSApplicationActivationPolicy::Accessory
+            && !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory)
+        {
             return Err("无法设置菜单栏应用模式".into());
         }
         let status =
@@ -309,12 +324,17 @@ pub fn run() -> Result<(), String> {
                 Some(NSApplicationDidChangeScreenParametersNotification),
                 Some(&app),
             );
+            notifications.addObserver_selector_name_object(
+                &actions,
+                sel!(willTerminate:),
+                Some(NSApplicationWillTerminateNotification),
+                Some(&app),
+            );
         }
         app.run();
         unsafe { notifications.removeObserver(&actions) };
-        HOTKEY.take();
-        end_session(mtm);
-        crate::pin::PinManager::close_all();
+        shutdown(mtm);
+        NSStatusBar::systemStatusBar().removeStatusItem(&status);
         Ok(())
     })
 }

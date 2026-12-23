@@ -1,6 +1,6 @@
 use crate::hotkey::Shortcut;
 use objc2::{AnyThread, Message, rc::Retained};
-use objc2_foundation::{NSString, NSUserDefaults, ns_string};
+use objc2_foundation::{NSBundle, NSString, NSUserDefaults, ns_string};
 
 pub struct Preferences {
     defaults: Retained<NSUserDefaults>,
@@ -13,8 +13,13 @@ impl Preferences {
     }
 
     fn for_domain(domain: &NSString) -> Result<Self, &'static str> {
-        let defaults = NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(domain))
-            .ok_or("无法打开 RustSnap 的系统偏好设置。")?;
+        // macOS 拒绝将当前应用的 bundle ID 用作额外的 suite。
+        let defaults = if NSBundle::mainBundle().bundleIdentifier().as_deref() == Some(domain) {
+            NSUserDefaults::standardUserDefaults()
+        } else {
+            NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(domain))
+                .ok_or("无法打开 RustSnap 的系统偏好设置。")?
+        };
         Ok(Self {
             defaults,
             domain: domain.retain(),

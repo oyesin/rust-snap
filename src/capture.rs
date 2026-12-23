@@ -17,7 +17,7 @@ use objc2_screen_capture_kit::{
 
 use crate::display;
 
-const PERMISSION: &str = "缺少屏幕录制权限。请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制（屏幕录制）」中允许启动程序的终端或 IDE，重新打开它后再运行。";
+const PERMISSION: &str = "缺少屏幕录制权限。请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制（屏幕录制）」中允许 RustSnap（开发模式下为终端或 IDE），重新打开它后再运行。";
 pub type Frame = CFRetained<CGImage>;
 type Outcome = Result<Frame, String>;
 
