@@ -1,3 +1,4 @@
+mod input;
 use std::cell::{Cell, RefCell};
 
 use crate::{
@@ -15,10 +16,10 @@ use objc2::{
     runtime::AnyObject,
 };
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags as Modifiers, NSFont,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSPanel, NSScreen,
-    NSScreenSaverWindowLevel, NSStringDrawing, NSView, NSWindowAnimationBehavior,
-    NSWindowCollectionBehavior as Behavior, NSWindowStyleMask,
+    NSApplication, NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags as Modifiers,
+    NSEventType, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext,
+    NSPanel, NSScreen, NSScreenSaverWindowLevel, NSStringDrawing, NSView,
+    NSWindowAnimationBehavior, NSWindowCollectionBehavior as Behavior, NSWindowStyleMask,
 };
 use objc2_core_graphics::{CGContext, CGImage, CGInterpolationQuality};
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
@@ -27,6 +28,7 @@ struct Frozen {
     image: Frame,
     selection: Cell<Selection>,
     editor: RefCell<Editor>,
+    input: RefCell<Option<input::Input>>,
     pressed: Cell<Option<Action>>,
     export_error: RefCell<Option<String>>,
 }
@@ -63,6 +65,7 @@ impl Frozen {
             image,
             selection: Cell::default(),
             editor: RefCell::default(),
+            input: RefCell::default(),
             pressed: Cell::default(),
             export_error: RefCell::default(),
         }
@@ -70,7 +73,11 @@ impl Frozen {
 
     fn toolbar(&self, map: PixelMapping) -> Option<Toolbar> {
         match self.selection.get() {
-            Selection::Selected(r) => Some(Toolbar::new(map.logical_rect(r), map.overlay)),
+            Selection::Selected(r) => Some(Toolbar::new(
+                map.logical_rect(r),
+                map.overlay,
+                &self.editor.borrow(),
+            )),
             _ => None,
         }
     }
@@ -134,15 +141,30 @@ impl Frozen {
         copy: impl FnOnce(&export::Screenshot) -> Result<(), String>,
         save: impl FnOnce(&export::Screenshot) -> Result<Outcome, String>,
     ) -> Result<Outcome, String> {
+        if self.editor.borrow().text_position().is_some()
+            && !matches!(
+                action,
+                Action::Color(_) | Action::FontSize(_) | Action::CancelText | Action::ConfirmText
+            )
+        {
+            return Ok(Outcome::KeepOpen);
+        }
         match action {
             Action::Tool(tool) => self.editor.borrow_mut().select_tool(tool),
             Action::Color(color) => self.editor.borrow_mut().style.color = color,
+            Action::FontSize(size) => self.editor.borrow_mut().font_size = size,
+            Action::ConfirmText | Action::CancelText => {
+                self.end_text(action == Action::ConfirmText)
+            }
             Action::Width(width) => self.editor.borrow_mut().style.width = width,
             Action::Undo => self.editor.borrow_mut().undo(),
             Action::Redo => self.editor.borrow_mut().redo(),
             Action::Cancel => return Ok(Outcome::Done),
             Action::Copy => return self.export(|shot| copy(shot).map(|()| Outcome::Done)),
             Action::Save => return self.export(save),
+        }
+        if matches!(action, Action::Color(_) | Action::FontSize(_)) {
+            self.style_input();
         }
         Ok(Outcome::KeepOpen)
     }
@@ -154,6 +176,10 @@ impl Frozen {
         let Some(pixels) = self.selection.get().pixels() else {
             return Ok(Outcome::KeepOpen);
         };
+        // 画笔必须等到松手，文字必须先退出编辑。原有图形仍可在拖动时导出。
+        if !self.editor.borrow().can_export() {
+            return Ok(Outcome::KeepOpen);
+        }
         // 按键也可能发生在拖动中。模态对话框会接管 mouseUp，固定当前预览以便取消后继续编辑。
         self.selection.set(Selection::Selected(pixels));
         self.pressed.set(None);
@@ -227,6 +253,7 @@ define_class!(
                 draw_selection(&cg, bounds, rect, editor.locked());
                 let error = frozen.export_error.borrow().clone();
                 draw_label(&cg, bounds, rect, pixels, error.as_deref(), bar);
+                frozen.draw_input_frame(&cg);
                 if let Some(bar) = bar {
                     bar.draw(&cg, |r| view_rect(bounds, r), &editor, frozen.pressed.get());
                 }
@@ -249,6 +276,13 @@ impl FrozenView {
             // 保存框可能重入 AppKit，关闭会话也会卸载视图，处理完成前保留接收者。
             self.retain().handle(action);
         } else {
+            let position = frozen.editor.borrow().text_position();
+            if kind == Pointer::Down
+                && frozen.input.borrow().is_none()
+                && let Some(position) = position
+            {
+                self.open_input(position);
+            }
             self.setNeedsDisplay(true);
         }
     }
@@ -293,7 +327,8 @@ impl FrozenView {
             }
         }
         // runModal 允许 AppKit 重入，已从窗口卸载的视图不应重新显示。
-        if let Some(window) = self.window()
+        if action == Action::Save
+            && let Some(window) = self.window()
             && !window.isVisible()
         {
             window.makeKeyAndOrderFront(None);
@@ -410,13 +445,32 @@ define_class!(
 
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, _: Option<&objc2::runtime::AnyObject>) {
-            crate::app::end_session(self.mtm());
+            if let Some(view) = self.editing_view() {
+                view.handle(Action::CancelText);
+            } else {
+                crate::app::end_session(self.mtm());
+            }
+        }
+
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            // Esc 和确认键在文本系统消费前处理，普通回车、方向键和组合输入仍走原生分派。
+            if event.r#type() == NSEventType::KeyDown
+                && let Some(view) = self.editing_view()
+                && view.input_key(event)
+            {
+                return;
+            }
+            // SAFETY: 其余事件按原签名交给 NSPanel 和当前第一响应者。
+            unsafe { let _: () = msg_send![super(self), sendEvent: event]; }
         }
 
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             // Command 组合键会先经过 AppKit 的快捷键分派，可能不会到达 keyDown:。
-            if self.isKeyWindow()
+            if let Some(view) = self.editing_view() {
+                view.input_key(event)
+            } else if self.isKeyWindow()
                 && let Some(action @ (Action::Save | Action::Undo | Action::Redo)) = shortcut(event.keyCode(), event.modifierFlags()) {
                 self.dispatch(event, action);
                 true
@@ -428,6 +482,9 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
+            if self.editing_view().is_some() {
+                return;
+            }
             if let Some(action) = shortcut(event.keyCode(), event.modifierFlags()) {
                 self.dispatch(event, action);
             }
@@ -436,6 +493,13 @@ define_class!(
 );
 
 impl Panel {
+    fn editing_view(&self) -> Option<Retained<FrozenView>> {
+        self.contentView()?
+            .downcast::<FrozenView>()
+            .ok()
+            .filter(|view| view.ivars().editor.borrow().text_position().is_some())
+    }
+
     fn dispatch(&self, event: &NSEvent, action: Action) {
         if !event.isARepeat()
             && let Some(view) = self

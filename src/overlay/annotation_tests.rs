@@ -2,7 +2,7 @@
 use super::{tests::rgb, *};
 use crate::editor::{
     Tool,
-    annotation::{Annotation, Color, LineWidth, StrokeStyle},
+    annotation::{Annotation, Color, FontSize, LineWidth, StrokeStyle},
 };
 use objc2::{AnyThread, rc::autoreleasepool};
 use objc2_app_kit::{NSBitmapImageRep, NSDeviceRGBColorSpace, NSPasteboardTypePNG};
@@ -282,6 +282,8 @@ fn overlaid_toolbar_owns_press_drag_and_release_without_marking_or_moving() {
             Action::Tool(Tool::Arrow),
             Action::Tool(Tool::Rectangle),
             Action::Tool(Tool::Ellipse),
+            Action::Tool(Tool::Freehand),
+            Action::Tool(Tool::Text),
             Action::Color(Color::Red),
             Action::Color(Color::Yellow),
             Action::Color(Color::Green),
@@ -414,11 +416,14 @@ fn outline_drag_in_all_four_directions_normalizes_local_pixel_bounds() {
                 frame.pointer(Pointer::Drag, end, map);
                 assert_eq!(
                     frame.editor.borrow().preview().collect::<Vec<_>>(),
-                    [expected]
+                    [&expected]
                 );
                 assert!(frame.editor.borrow().annotations().is_empty());
                 frame.pointer(Pointer::Up, end, map);
-                assert_eq!(frame.editor.borrow().annotations(), [expected]);
+                assert_eq!(
+                    frame.editor.borrow().annotations(),
+                    std::slice::from_ref(&expected)
+                );
                 assert_eq!(frame.selection.get(), Selection::Selected(CROP));
                 edit(&frame, map, Action::Undo);
             }
@@ -669,5 +674,191 @@ fn toolbar_swatches_draw_at_their_click_targets() {
                 }
             }
         }
+    });
+}
+
+#[test]
+fn text_toolbar_keeps_enter_save_and_history_isolated_until_cancelled() {
+    autoreleasepool(|_| {
+        let (frame, _, map) = canvas();
+        edit(&frame, map, Action::Tool(Tool::Text));
+        frame.pointer(Pointer::Down, Point::new(30., 33.), map);
+        assert_eq!(frame.editor.borrow().text_position(), None);
+        frame.pointer(Pointer::Down, Point::new(100., 64.), map);
+        frame.pointer(Pointer::Up, Point::new(120., 120.), map);
+        edit(&frame, map, Action::FontSize(FontSize::Small));
+        edit(&frame, map, Action::Color(Color::Yellow));
+        for action in [
+            Action::Copy,
+            Action::Save,
+            Action::Undo,
+            Action::Redo,
+            Action::Cancel,
+        ] {
+            assert_eq!(
+                frame.perform(action, |_| panic!(), |_| panic!()),
+                Ok(Outcome::KeepOpen)
+            );
+            assert_eq!(
+                frame.editor.borrow().text_position(),
+                Some(Point::new(60., 34.))
+            );
+        }
+        edit(&frame, map, Action::CancelText);
+        assert!(frame.editor.borrow().annotations().is_empty());
+        assert_eq!(
+            frame.perform(Action::Cancel, |_| panic!(), |_| panic!()),
+            Ok(Outcome::Done)
+        );
+    });
+}
+
+#[test]
+fn freehand_sparse_and_dense_points_have_round_caps_no_breaks_and_clip() {
+    autoreleasepool(|_| {
+        let (frame, bounds, map) = canvas();
+        edit(&frame, map, Action::Tool(Tool::Freehand));
+        edit(&frame, map, Action::Width(LineWidth::Thick));
+        let clean = preview(&frame, bounds);
+        frame.pointer(Pointer::Down, Point::new(80., 100.), map);
+        frame.pointer(Pointer::Up, Point::new(80., 100.), map);
+        frame.pointer(Pointer::Down, Point::new(80., 150.), map);
+        for x in 0..=500 {
+            frame.pointer(Pointer::Drag, Point::new(80. + x as f64 / 5., 150.), map);
+        }
+        for (x, y) in [(310., 150.), (310., 240.), (600., 240.)] {
+            frame.pointer(Pointer::Drag, Point::new(x, y), map);
+        }
+        let dragging = preview(&frame, bounds);
+        assert_eq!(frame.editor.borrow().annotations().len(), 1);
+        frame.pointer(Pointer::Up, Point::new(600., 240.), map);
+        let finished = preview(&frame, bounds);
+        let copied = decode(&copy_bytes(&frame));
+        assert_eq!(rgb(&finished, 80, 100), RED);
+        assert_eq!(rgb(&finished, 77, 149), RED);
+        assert_ne!(rgb(&finished, 76, 146), RED);
+        assert_eq!(rgb(&finished, 311, 148), RED);
+        assert_ne!(rgb(&finished, 313, 146), RED);
+        for (x, y) in (80..310)
+            .map(|x| (x, 150))
+            .chain((150..240).map(|y| (310, y)))
+            .chain((310..440).map(|x| (x, 240)))
+        {
+            assert_eq!(rgb(&dragging, x, y), RED);
+            assert_eq!(rgb(&finished, x, y), RED);
+            assert_eq!(rgb(&copied, x - 40, y - 30), RED);
+        }
+        assert_eq!(rgb(&finished, 440, 240), rgb(&clean, 440, 240));
+        edit(&frame, map, Action::Undo);
+        assert_eq!(frame.editor.borrow().annotations().len(), 1);
+        edit(&frame, map, Action::Redo);
+        assert_eq!(frame.editor.borrow().annotations().len(), 2);
+    });
+}
+
+#[test]
+fn textkit_mixed_lines_match_retina_preview_copy_and_file_and_clip() {
+    autoreleasepool(|_| {
+        let (frame, _, _) = canvas();
+        let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(320., 240.));
+        let map = mapping(bounds, &frame.image);
+        let before = preview(&frame, bounds);
+        edit(&frame, map, Action::Tool(Tool::Text));
+        for (x, y, size, color, content) in [
+            (
+                10.,
+                10.,
+                FontSize::Small,
+                Color::Red,
+                "Rust 截图工具 3840×2160\n第二行 ABC",
+            ),
+            (10., 110., FontSize::Medium, Color::Blue, "Rust 截图工具"),
+            (10., 170., FontSize::Large, Color::Green, "Rust 截图工具"),
+            (372., 269., FontSize::Large, Color::Red, "截图\n越界"),
+        ] {
+            frame.pointer(
+                Pointer::Down,
+                Point::new((40. + x) / 2., (30. + y) / 2.),
+                map,
+            );
+            edit(&frame, map, Action::FontSize(size));
+            edit(&frame, map, Action::Color(color));
+            frame.editor.borrow_mut().end_text(Some(content.into()));
+        }
+        let finished = preview(&frame, bounds);
+        let copied = decode(&copy_bytes(&frame));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("text.png");
+        frame
+            .export(|shot| {
+                export::save_selected(Some(&path), shot)?;
+                Ok(Outcome::Done)
+            })
+            .unwrap();
+        let saved = decode(&std::fs::read(path).unwrap());
+        for (x1, x2, y1, y2, color) in [
+            (10, 62, 10, 42, RED),
+            (70, 150, 10, 42, RED),
+            (175, 300, 10, 42, RED),
+            (10, 110, 44, 82, RED),
+            (10, 180, 110, 160, [0, 0, 255]),
+            (10, 230, 170, 240, [0, 255, 0]),
+            (372, 400, 269, 300, RED),
+        ] {
+            let count = (y1..y2)
+                .flat_map(|y| (x1..x2).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    rgb(&copied, x, y) == color && rgb(&before, x + 40, y + 30) != color
+                })
+                .count();
+            assert!(count > 15, "缺少字形 ({x1},{y1})，着色像素 {count}");
+        }
+        for x in 40..520 {
+            assert_eq!(rgb(&finished, x, 335), rgb(&before, x, 335));
+        }
+        for y in 30..390 {
+            assert_eq!(rgb(&finished, 445, y), rgb(&before, 445, y));
+        }
+        let one_x = preview(&frame, NSRect::new(NSPoint::ZERO, NSSize::new(640., 480.)));
+        assert_same_pixels(&one_x, &finished, &copied, &saved);
+    });
+}
+
+#[test]
+fn freehand_waits_for_mouse_up_and_restores_whole_curve_after_redo() {
+    autoreleasepool(|_| {
+        let (frame, _, map) = canvas();
+        edit(&frame, map, Action::Tool(Tool::Freehand));
+        edit(&frame, map, Action::Color(Color::Blue));
+        let point = |x: f64| Point::new(x, 150. + 60. * (x / 50.).sin());
+        frame.pointer(Pointer::Down, point(39.), map);
+        frame.pointer(Pointer::Up, point(100.), map);
+        assert!(frame.editor.borrow().annotations().is_empty());
+        let clean = copy_bytes(&frame);
+        frame.pointer(Pointer::Down, point(50.), map);
+        for x in (51..200).chain((200..420).step_by(40)) {
+            frame.pointer(Pointer::Drag, point(x as f64), map);
+        }
+        for action in [Action::Copy, Action::Save] {
+            assert_eq!(
+                frame.perform(action, |_| panic!(), |_| panic!()),
+                Ok(Outcome::KeepOpen)
+            );
+        }
+        assert!(frame.editor.borrow().annotations().is_empty());
+        frame.pointer(Pointer::Up, point(430.), map);
+        let curve = copy_bytes(&frame);
+        let image = decode(&curve);
+        for x in 50..430 {
+            let y = point(x as f64).y as isize;
+            assert!(
+                (y - 7..=y + 7).any(|i| rgb(&image, x - 40, i - 30) == [0, 0, 255]),
+                "断线 x={x}"
+            );
+        }
+        edit(&frame, map, Action::Undo);
+        assert!(copy_bytes(&frame) == clean);
+        edit(&frame, map, Action::Redo);
+        assert!(copy_bytes(&frame) == curve);
     });
 }

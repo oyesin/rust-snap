@@ -14,9 +14,11 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSImageRep", "objc2-core-graphics", "NSAttributedString", "NSStringDrawing",
     "NSColor", "NSFont", "NSPasteboard", "NSPasteboardItem", "NSSavePanel",
     "objc2-uniform-type-identifiers",
+    "NSText", "NSTextView", "NSTextContainer", "NSTextStorage", "NSLayoutManager",
+    "NSTextInputClient", "NSScrollView",
 ] }
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDirectDisplay", "CGImage", "CGWindow"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSString", "NSEnumerator", "NSDateFormatter", "NSLocale", "NSFormatter", "NSURL"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDirectDisplay", "CGImage", "CGWindow", "CGPath"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSString", "NSEnumerator", "NSDateFormatter", "NSLocale", "NSFormatter", "NSURL", "NSUndoManager"] }
 objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["std", "UTCoreTypes"] }
 objc2-screen-capture-kit = { version = "=0.3.2", default-features = false, features = ["std", "SCError", "SCScreenshotManager", "SCShareableContent", "SCStream", "block2", "objc2-core-graphics"] }
 dispatch2 = "0.3.1"

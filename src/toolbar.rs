@@ -8,7 +8,7 @@ use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 use crate::{
     editor::{
         Editor, Tool,
-        annotation::{Color, LineWidth},
+        annotation::{Color, FontSize, LineWidth},
     },
     geometry::{Point, Rect, Size},
 };
@@ -18,6 +18,9 @@ pub enum Action {
     Tool(Tool),
     Color(Color),
     Width(LineWidth),
+    FontSize(FontSize),
+    ConfirmText,
+    CancelText,
     Undo,
     Redo,
     Cancel,
@@ -29,7 +32,8 @@ impl Action {
     fn width(self) -> f64 {
         match self {
             Self::Color(_) => 28.,
-            Self::Width(_) => 32.,
+            Self::Width(_) | Self::FontSize(_) => 32.,
+            Self::Tool(_) => 36.,
             _ => 48.,
         }
     }
@@ -39,36 +43,51 @@ impl Action {
             Self::Tool(tool) => editor.tool() == Some(tool),
             Self::Color(color) => editor.style.color == color,
             Self::Width(width) => editor.style.width == width,
+            Self::FontSize(size) => editor.font_size == size,
             _ => false,
         }
     }
 }
 
 type Group = &'static [(Action, &'static str)];
-const GROUPS: [Group; 4] = [
-    &[
-        (Action::Tool(Tool::Arrow), "箭头"),
-        (Action::Tool(Tool::Rectangle), "矩形"),
-        (Action::Tool(Tool::Ellipse), "椭圆"),
-    ],
-    &[
-        (Action::Color(Color::Red), ""),
-        (Action::Color(Color::Yellow), ""),
-        (Action::Color(Color::Green), ""),
-        (Action::Color(Color::Blue), ""),
-        (Action::Color(Color::White), ""),
-        (Action::Color(Color::Black), ""),
-        (Action::Width(LineWidth::Thin), "细"),
-        (Action::Width(LineWidth::Medium), "中"),
-        (Action::Width(LineWidth::Thick), "粗"),
-    ],
-    &[(Action::Undo, "撤销"), (Action::Redo, "重做")],
-    &[
-        (Action::Cancel, "取消"),
-        (Action::Save, "保存"),
-        (Action::Copy, "复制"),
-    ],
+const TOOLS: Group = &[
+    (Action::Tool(Tool::Arrow), "箭头"),
+    (Action::Tool(Tool::Rectangle), "矩形"),
+    (Action::Tool(Tool::Ellipse), "椭圆"),
+    (Action::Tool(Tool::Freehand), "画笔"),
+    (Action::Tool(Tool::Text), "文字"),
 ];
+const COLORS: Group = &[
+    (Action::Color(Color::Red), ""),
+    (Action::Color(Color::Yellow), ""),
+    (Action::Color(Color::Green), ""),
+    (Action::Color(Color::Blue), ""),
+    (Action::Color(Color::White), ""),
+    (Action::Color(Color::Black), ""),
+];
+const WIDTHS: Group = &[
+    (Action::Width(LineWidth::Thin), "细"),
+    (Action::Width(LineWidth::Medium), "中"),
+    (Action::Width(LineWidth::Thick), "粗"),
+];
+const SIZES: Group = &[
+    (Action::FontSize(FontSize::Small), "小"),
+    (Action::FontSize(FontSize::Medium), "中"),
+    (Action::FontSize(FontSize::Large), "大"),
+];
+const HISTORY: Group = &[(Action::Undo, "撤销"), (Action::Redo, "重做")];
+const FINISH: Group = &[
+    (Action::Cancel, "取消"),
+    (Action::Save, "保存"),
+    (Action::Copy, "复制"),
+];
+const EDITING: &[Group] = &[
+    COLORS,
+    SIZES,
+    &[(Action::CancelText, "取消"), (Action::ConfirmText, "确认")],
+];
+const DRAWING: &[Group] = &[TOOLS, COLORS, WIDTHS, HISTORY, FINISH];
+const TEXT: &[Group] = &[TOOLS, COLORS, SIZES, HISTORY, FINISH];
 const GAP: f64 = 10.;
 
 fn row_width(groups: &[Group]) -> f64 {
@@ -90,16 +109,26 @@ pub struct Button {
 #[derive(Clone, Copy)]
 pub struct Toolbar {
     pub rect: Rect,
+    groups: &'static [Group],
     groups_per_row: usize,
 }
 
 impl Toolbar {
-    pub fn new(selection: Rect, screen: Size) -> Self {
-        // 窄屏在样式组后换行，保留每组内的按钮顺序和足够的点击区域。
-        let (groups_per_row, width, height) = if screen.width < row_width(&GROUPS) * 0.9 {
-            (2, row_width(&GROUPS[..2]), 64.)
+    pub fn new(selection: Rect, screen: Size, editor: &Editor) -> Self {
+        let editing = editor.text_position().is_some();
+        let groups = if editing {
+            EDITING
+        } else if editor.tool() == Some(Tool::Text) {
+            TEXT
         } else {
-            (4, row_width(&GROUPS), 40.)
+            DRAWING
+        };
+        // 窄屏在样式组后换行，保留每组内的按钮顺序和足够的点击区域。
+        let (groups_per_row, width, height) = if !editing && screen.width < row_width(groups) * 0.9
+        {
+            (3, row_width(&groups[..3]), 64.)
+        } else {
+            (groups.len(), row_width(groups), 40.)
         };
         let width = screen.width.min(width);
         let height = screen.height.min(height);
@@ -118,15 +147,16 @@ impl Toolbar {
                 right: left + width,
                 bottom: top + height,
             },
+            groups,
             groups_per_row,
         }
     }
 
     // 统一使用左上原点的逻辑坐标，绘制和命中测试共享分组、换行及缩放。
     pub fn buttons(self) -> Vec<Button> {
-        let mut buttons = Vec::with_capacity(17);
+        let mut buttons = Vec::with_capacity(19);
         let r = self.rect;
-        let rows = GROUPS.chunks(self.groups_per_row);
+        let rows = self.groups.chunks(self.groups_per_row);
         let height = (r.bottom - r.top) / rows.len() as f64;
         for (row, groups) in rows.enumerate() {
             let top = r.top + row as f64 * height;
@@ -195,7 +225,7 @@ impl Toolbar {
                 draw_swatch(cg, frame, color, selected, down);
                 continue;
             }
-            if selected || down || action == Action::Copy {
+            if selected || down || matches!(action, Action::Copy | Action::ConfirmText) {
                 let (r, g, b) = if down {
                     (0.23, 0.29, 0.36)
                 } else if selected {
@@ -289,6 +319,7 @@ mod tests {
                     bottom,
                 },
                 screen,
+                &Editor::default(),
             )
             .rect
         };
@@ -316,9 +347,9 @@ mod tests {
                     Point::new(width - 20., height - 30.),
                 ),
             ] {
-                let bar = Toolbar::new(selection, screen);
+                let bar = Toolbar::new(selection, screen, &Editor::default());
                 let buttons = bar.buttons();
-                assert_eq!(buttons.len(), 17);
+                assert_eq!(buttons.len(), 19);
                 for button in buttons {
                     let r = button.rect;
                     assert!(area.contains(Point::new(r.left, r.top)));

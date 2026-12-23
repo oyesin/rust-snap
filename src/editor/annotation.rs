@@ -49,7 +49,7 @@ pub struct StrokeStyle {
 }
 
 /// 选区内的图像像素坐标，以选区左上角为原点，Y 向下。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Annotation {
     Arrow {
         start: Point,
@@ -64,14 +64,32 @@ pub enum Annotation {
         bounds: Rect,
         style: StrokeStyle,
     },
+    Freehand {
+        points: Vec<Point>,
+        style: StrokeStyle,
+    },
+    Text {
+        position: Point,
+        content: String,
+        font_size: FontSize,
+        color: Color,
+    },
 }
 
-impl Annotation {
-    pub fn style(self) -> StrokeStyle {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FontSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl FontSize {
+    pub fn pixels(self) -> f64 {
         match self {
-            Self::Arrow { style, .. }
-            | Self::Rectangle { style, .. }
-            | Self::Ellipse { style, .. } => style,
+            Self::Small => 24.,
+            Self::Medium => 32.,
+            Self::Large => 48.,
         }
     }
 }

@@ -8,6 +8,7 @@ mod hotkey;
 mod overlay;
 mod renderer;
 mod selection;
+mod text;
 mod toolbar;
 
 use std::{path::Path, process::ExitCode};

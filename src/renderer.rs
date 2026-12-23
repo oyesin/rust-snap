@@ -1,13 +1,13 @@
 //! 预览和导出使用相同的像素路径。只有绘制目标的原点和缩放不同。
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGContext, CGImage, CGImageAlphaInfo,
-    CGInterpolationQuality,
+    CGInterpolationQuality, CGLineCap, CGLineJoin,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use crate::{
     capture::Frame,
-    editor::annotation::Annotation,
+    editor::annotation::{Annotation, StrokeStyle},
     geometry::{Point, Rect},
 };
 
@@ -34,15 +34,15 @@ pub fn composite(cropped: Frame, annotations: &[Annotation]) -> Result<Frame, St
     let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(width as f64, height as f64));
     CGContext::set_interpolation_quality(Some(&cg), CGInterpolationQuality::None);
     CGContext::draw_image(Some(&cg), bounds, Some(&cropped));
-    draw(&cg, bounds, (width, height), annotations.iter().copied());
+    draw(&cg, bounds, (width, height), annotations.iter());
     CGBitmapContextCreateImage(Some(&cg)).ok_or_else(|| "无法合成标注".into())
 }
 
-pub fn draw(
+pub fn draw<'a>(
     cg: &CGContext,
     target: NSRect,
     (width, height): (usize, usize),
-    annotations: impl Iterator<Item = Annotation>,
+    annotations: impl Iterator<Item = &'a Annotation>,
 ) {
     // 两种 CGContext 均为左下原点。把局部像素空间映射到目标矩形，不修改标注本身。
     CGContext::save_g_state(Some(cg));
@@ -58,25 +58,58 @@ pub fn draw(
         -target.size.height / height as f64,
     );
     for annotation in annotations {
-        let style = annotation.style();
-        let (r, g, b) = style.color.rgb();
-        let width = style.width.pixels();
-        CGContext::set_rgb_stroke_color(Some(cg), r, g, b, 1.);
-        CGContext::set_line_width(Some(cg), width);
-        match annotation {
-            Annotation::Arrow { start, end, .. } => {
+        match *annotation {
+            Annotation::Arrow { start, end, style } => {
+                let (r, g, b) = style.color.rgb();
                 CGContext::set_rgb_fill_color(Some(cg), r, g, b, 1.);
-                draw_arrow(cg, start, end, width);
+                draw_arrow(cg, start, end, style.width.pixels());
             }
-            Annotation::Rectangle { bounds, .. } => {
+            Annotation::Rectangle { bounds, style } => {
+                stroke(cg, style);
                 CGContext::stroke_rect(Some(cg), pixel_rect(bounds))
             }
-            Annotation::Ellipse { bounds, .. } => {
+            Annotation::Ellipse { bounds, style } => {
+                stroke(cg, style);
                 CGContext::stroke_ellipse_in_rect(Some(cg), pixel_rect(bounds))
             }
+            Annotation::Freehand { ref points, style } => draw_freehand(cg, points, style),
+            Annotation::Text {
+                position,
+                ref content,
+                font_size,
+                color,
+            } => crate::text::draw(cg, position, content, font_size, color),
         }
     }
     CGContext::restore_g_state(Some(cg));
+}
+
+fn stroke(cg: &CGContext, style: StrokeStyle) {
+    let (r, g, b) = style.color.rgb();
+    CGContext::set_rgb_stroke_color(Some(cg), r, g, b, 1.);
+    CGContext::set_line_width(Some(cg), style.width.pixels());
+}
+
+fn draw_freehand(cg: &CGContext, points: &[Point], style: StrokeStyle) {
+    let Some((start, rest)) = points.split_first() else {
+        return;
+    };
+    CGContext::save_g_state(Some(cg));
+    stroke(cg, style);
+    let cg = Some(cg);
+    CGContext::set_line_cap(cg, CGLineCap::Round);
+    CGContext::set_line_join(cg, CGLineJoin::Round);
+    CGContext::begin_path(cg);
+    CGContext::move_to_point(cg, start.x, start.y);
+    // 一条连续路径连接稀疏采样点，零长度线段的圆头也能画出单击的圆点。
+    if rest.is_empty() {
+        CGContext::add_line_to_point(cg, start.x, start.y);
+    }
+    for p in rest {
+        CGContext::add_line_to_point(cg, p.x, p.y);
+    }
+    CGContext::stroke_path(cg);
+    CGContext::restore_g_state(cg);
 }
 
 fn pixel_rect(bounds: Rect) -> NSRect {
