@@ -6,6 +6,7 @@ mod export;
 mod geometry;
 mod hotkey;
 mod overlay;
+mod pin;
 mod renderer;
 mod selection;
 mod text;

@@ -8,7 +8,8 @@ use std::{
 
 use objc2::{AnyThread, MainThreadMarker, rc::Retained};
 use objc2_app_kit::{
-    NSBitmapImageFileType, NSBitmapImageRep, NSModalResponseCancel, NSModalResponseOK, NSSavePanel,
+    NSApplication, NSBitmapImageFileType, NSBitmapImageRep, NSModalResponseCancel,
+    NSModalResponseOK, NSSavePanel,
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
@@ -117,8 +118,15 @@ pub enum SaveResult {
 }
 
 pub fn save_from_panel(mtm: MainThreadMarker, shot: &Screenshot) -> Result<SaveResult, String> {
+    let app = NSApplication::sharedApplication(mtm);
+    let was_active = app.isActive();
+    app.activate();
+    let path = choose_path(mtm);
+    if !was_active && app.isActive() {
+        app.deactivate();
+    }
     // NSSavePanel 已完成同名确认。路径不离开本次调用，重试必须重新选取。
-    save_selected(choose_path(mtm)?.as_deref(), shot)
+    save_selected(path?.as_deref(), shot)
 }
 
 pub fn save_selected(path: Option<&Path>, shot: &Screenshot) -> Result<SaveResult, String> {

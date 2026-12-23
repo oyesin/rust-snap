@@ -25,6 +25,7 @@ pub enum Action {
     Undo,
     Redo,
     Cancel,
+    Pin,
     Save,
     Copy,
 }
@@ -88,6 +89,7 @@ const MOSAIC_SIZES: Group = &[
 const HISTORY: Group = &[(Action::Undo, "撤销"), (Action::Redo, "重做")];
 const FINISH: Group = &[
     (Action::Cancel, "取消"),
+    (Action::Pin, "钉图"),
     (Action::Save, "保存"),
     (Action::Copy, "复制"),
 ];
@@ -386,7 +388,7 @@ mod tests {
             ] {
                 let bar = Toolbar::new(selection, screen, &Editor::default());
                 let buttons = bar.buttons();
-                assert_eq!(buttons.len(), 21);
+                assert_eq!(buttons.len(), 22);
                 for button in buttons {
                     let r = button.rect;
                     assert!(area.contains(Point::new(r.left, r.top)));

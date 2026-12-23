@@ -127,6 +127,7 @@ define_class!(
         fn quit(&self, _: &AnyObject) {
             HOTKEY.take();
             end_session(self.mtm());
+            crate::pin::PinManager::close_all();
             NSApplication::sharedApplication(self.mtm()).terminate(None);
         }
     }
@@ -163,6 +164,7 @@ pub fn run() -> Result<(), String> {
         app.run();
         HOTKEY.take();
         end_session(mtm);
+        crate::pin::PinManager::close_all();
         Ok(())
     })
 }

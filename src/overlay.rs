@@ -16,10 +16,10 @@ use objc2::{
     runtime::AnyObject,
 };
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags as Modifiers,
-    NSEventType, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext,
-    NSPanel, NSScreen, NSScreenSaverWindowLevel, NSStringDrawing, NSView,
-    NSWindowAnimationBehavior, NSWindowCollectionBehavior as Behavior, NSWindowStyleMask,
+    NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags as Modifiers, NSEventType, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSPanel, NSScreen,
+    NSScreenSaverWindowLevel, NSStringDrawing, NSView, NSWindowAnimationBehavior,
+    NSWindowCollectionBehavior as Behavior, NSWindowStyleMask,
 };
 use objc2_core_graphics::{CGContext, CGImage, CGInterpolationQuality};
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
@@ -230,6 +230,7 @@ impl Frozen {
         action: Action,
         copy: impl FnOnce(&export::Screenshot) -> Result<(), String>,
         save: impl FnOnce(&export::Screenshot) -> Result<Outcome, String>,
+        pin: impl FnOnce(export::Screenshot, PixelRect) -> Result<(), String>,
     ) -> Result<Outcome, String> {
         if self.editor.borrow().text_position().is_some()
             && !matches!(
@@ -253,6 +254,12 @@ impl Frozen {
             Action::Cancel => return Ok(Outcome::Done),
             Action::Copy => return self.export(|shot| copy(shot).map(|()| Outcome::Done)),
             Action::Save => return self.export(save),
+            Action::Pin => {
+                if let Some((shot, pixels)) = self.prepare_export()? {
+                    pin(shot, pixels)?;
+                    return Ok(Outcome::Done);
+                }
+            }
         }
         if matches!(action, Action::Color(_) | Action::FontSize(_)) {
             self.style_input();
@@ -264,19 +271,26 @@ impl Frozen {
         &self,
         write: impl FnOnce(&export::Screenshot) -> Result<Outcome, String>,
     ) -> Result<Outcome, String> {
+        match self.prepare_export()? {
+            Some((shot, _)) => write(&shot),
+            None => Ok(Outcome::KeepOpen),
+        }
+    }
+
+    fn prepare_export(&self) -> Result<Option<(export::Screenshot, PixelRect)>, String> {
         let Some(pixels) = self.selection.get().pixels() else {
-            return Ok(Outcome::KeepOpen);
+            return Ok(None);
         };
         // 画笔和遮盖必须等到松手，文字必须先退出编辑。
         if !self.editor.borrow().can_export() {
-            return Ok(Outcome::KeepOpen);
+            return Ok(None);
         }
         // 按键也可能发生在拖动中。模态对话框会接管 mouseUp，固定当前预览以便取消后继续编辑。
         self.selection.set(Selection::Selected(pixels));
         self.pressed.set(None);
         self.editor.borrow_mut().finish();
         let shot = export::crop(&self.image, pixels, self.editor.borrow().annotations())?;
-        write(&shot)
+        Ok(Some((shot, pixels)))
     }
 }
 
@@ -389,14 +403,7 @@ impl FrozenView {
         let window = self.window().ok_or("截图窗口已关闭")?;
         // 屏保层级的非激活面板会挡住保存框。只隐藏窗口，会话继续持有原图和选区。
         window.orderOut(None);
-        let app = NSApplication::sharedApplication(self.mtm());
-        let was_active = app.isActive();
-        app.activate();
-        let result = export::save_from_panel(self.mtm(), shot);
-        if !was_active && app.isActive() {
-            app.deactivate();
-        }
-        match result? {
+        match export::save_from_panel(self.mtm(), shot)? {
             export::SaveResult::Cancelled => Ok(Outcome::KeepOpen),
             export::SaveResult::Saved => Ok(Outcome::Done),
         }
@@ -409,15 +416,22 @@ impl FrozenView {
             action,
             |shot| clipboard::copy(mtm, shot),
             |shot| self.save(shot),
+            |shot, pixels| {
+                let window = self.window().ok_or("截图窗口已关闭")?;
+                let bounds = self.bounds();
+                let rect = mapping(bounds, &self.ivars().image).logical_rect(pixels);
+                let local = self.convertRect_toView(view_rect(bounds, rect), None);
+                crate::pin::show(mtm, shot, window.convertRectToScreen(local))
+            },
         );
         match result {
             Ok(Outcome::Done) => return crate::app::end_session(mtm),
             Ok(Outcome::KeepOpen) => (),
             Err(error) => {
-                let operation = if action == Action::Copy {
-                    "复制"
-                } else {
-                    "保存"
+                let operation = match action {
+                    Action::Copy => "复制",
+                    Action::Pin => "钉图",
+                    _ => "保存",
                 };
                 let message = format!("{operation}失败：{error}");
                 eprintln!("RustSnap：{message}");

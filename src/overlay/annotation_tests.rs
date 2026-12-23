@@ -67,7 +67,12 @@ fn edit(frame: &Frozen, map: PixelMapping, action: Action) {
     let clicked = click(frame, map, index);
     assert_eq!(clicked, action);
     assert_eq!(
-        frame.perform(clicked, |_| panic!("不应复制"), |_| panic!("不应保存")),
+        frame.perform(
+            clicked,
+            |_| panic!("不应复制"),
+            |_| panic!("不应保存"),
+            |_, _| panic!("不应钉图")
+        ),
         Ok(Outcome::KeepOpen)
     );
 }
@@ -303,6 +308,7 @@ fn overlaid_toolbar_owns_press_drag_and_release_without_marking_or_moving() {
             Action::Undo,
             Action::Redo,
             Action::Cancel,
+            Action::Pin,
             Action::Save,
             Action::Copy,
         ]
@@ -698,12 +704,13 @@ fn text_toolbar_keeps_enter_save_and_history_isolated_until_cancelled() {
         for action in [
             Action::Copy,
             Action::Save,
+            Action::Pin,
             Action::Undo,
             Action::Redo,
             Action::Cancel,
         ] {
             assert_eq!(
-                frame.perform(action, |_| panic!(), |_| panic!()),
+                frame.perform(action, |_| panic!(), |_| panic!(), |_, _| panic!()),
                 Ok(Outcome::KeepOpen)
             );
             assert_eq!(
@@ -714,7 +721,7 @@ fn text_toolbar_keeps_enter_save_and_history_isolated_until_cancelled() {
         edit(&frame, map, Action::CancelText);
         assert!(frame.editor.borrow().annotations().is_empty());
         assert_eq!(
-            frame.perform(Action::Cancel, |_| panic!(), |_| panic!()),
+            frame.perform(Action::Cancel, |_| panic!(), |_| panic!(), |_, _| panic!()),
             Ok(Outcome::Done)
         );
     });
@@ -846,9 +853,9 @@ fn freehand_waits_for_mouse_up_and_restores_whole_curve_after_redo() {
         for x in (51..200).chain((200..420).step_by(40)) {
             frame.pointer(Pointer::Drag, point(x as f64), map);
         }
-        for action in [Action::Copy, Action::Save] {
+        for action in [Action::Copy, Action::Save, Action::Pin] {
             assert_eq!(
-                frame.perform(action, |_| panic!(), |_| panic!()),
+                frame.perform(action, |_| panic!(), |_| panic!(), |_, _| panic!()),
                 Ok(Outcome::KeepOpen)
             );
         }
@@ -1006,9 +1013,9 @@ fn redaction_mosaic_strengths_match_block_averages_preview_and_export() {
             redaction_pointer(&frame, map, Pointer::Drag, 3.25, 5.25);
             let dragging = preview(&frame, bounds);
             assert!(frame.editor.borrow().annotations().is_empty());
-            for action in [Action::Copy, Action::Save] {
+            for action in [Action::Copy, Action::Save, Action::Pin] {
                 assert_eq!(
-                    frame.perform(action, |_| panic!(), |_| panic!()),
+                    frame.perform(action, |_| panic!(), |_| panic!(), |_, _| panic!()),
                     Ok(Outcome::KeepOpen)
                 );
             }
@@ -1225,5 +1232,43 @@ fn redaction_respects_arrow_order_and_shares_history_with_text() {
             edit(&frame, map, Action::Redo);
             assert_eq!(&copy_bytes(&frame), expected);
         }
+    });
+}
+
+#[test]
+fn pin_owns_flattened_png_after_retina_session_ends() {
+    autoreleasepool(|_| {
+        let (frame, bounds, map) = redaction_canvas(false, 2., 2.);
+        for (tool, start, end) in [
+            (Tool::Mosaic, (3., 5.), (50., 32.)),
+            (Tool::Arrow, (8., 40.), (90., 40.)),
+        ] {
+            edit(&frame, map, Action::Tool(tool));
+            redaction_pointer(&frame, map, Pointer::Down, start.0, start.1);
+            redaction_pointer(&frame, map, Pointer::Up, end.0, end.1);
+        }
+        edit(&frame, map, Action::Tool(Tool::Text));
+        redaction_pointer(&frame, map, Pointer::Down, 6., 48.);
+        frame.editor.borrow_mut().end_text(Some("PIN".into()));
+        assert_eq!(frame.editor.borrow().annotations().len(), 3);
+        let expected = copy_bytes(&frame);
+        let mut pinned = None;
+        let result = frame.perform(
+            Action::Pin,
+            |_| panic!(),
+            |_| panic!(),
+            |shot, pixels| {
+                let rect = view_rect(bounds, map.logical_rect(pixels));
+                assert_eq!(rect.size, NSSize::new(50.5, 38.5));
+                assert_eq!(rect.origin, NSPoint::new(269.5, 0.));
+                pinned = Some(shot);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(Outcome::Done));
+        drop(frame);
+        let shot = pinned.unwrap();
+        assert_eq!((shot.width, shot.height), (101, 77));
+        assert_eq!(shot.png, expected);
     });
 }
