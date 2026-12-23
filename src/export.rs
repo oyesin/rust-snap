@@ -17,7 +17,7 @@ use objc2_foundation::{
 };
 use objc2_uniform_type_identifiers::UTTypePNG;
 
-use crate::{check_dimensions, geometry::PixelRect};
+use crate::{check_dimensions, editor::annotation::Annotation, geometry::PixelRect, renderer};
 
 pub struct Screenshot {
     pub png: Vec<u8>,
@@ -29,7 +29,11 @@ pub fn conflict(path: &Path) -> String {
     format!("{} 已存在，请先移动或重命名该文件", path.display())
 }
 
-pub fn crop(image: &CGImage, pixels: PixelRect) -> Result<Screenshot, String> {
+pub fn crop(
+    image: &CGImage,
+    pixels: PixelRect,
+    annotations: &[Annotation],
+) -> Result<Screenshot, String> {
     if pixels.width == 0
         || pixels.height == 0
         || pixels.width > CGImage::width(Some(image)).saturating_sub(pixels.x)
@@ -50,7 +54,8 @@ pub fn crop(image: &CGImage, pixels: PixelRect) -> Result<Screenshot, String> {
             CGImage::height(Some(&cropped)),
         ),
     )?;
-    encode(&cropped)
+    let rendered = renderer::composite(cropped, annotations)?;
+    encode(&rendered)
 }
 
 pub fn encode(image: &CGImage) -> Result<Screenshot, String> {
@@ -133,11 +138,14 @@ pub enum SaveResult {
 
 pub fn save_from_panel(mtm: MainThreadMarker, shot: &Screenshot) -> Result<SaveResult, String> {
     // NSSavePanel 已完成同名确认。路径不离开本次调用，重试必须重新选取。
-    let path = choose_path(mtm)?;
-    let result = file::save(path.as_deref(), |file| file.write_all(&shot.png))
-        .map_err(|err| err.to_string())?;
+    save_selected(choose_path(mtm)?.as_deref(), shot)
+}
+
+pub fn save_selected(path: Option<&Path>, shot: &Screenshot) -> Result<SaveResult, String> {
+    let result =
+        file::save(path, |file| file.write_all(&shot.png)).map_err(|err| err.to_string())?;
     if let Some(path) = path {
-        report_saved(shot, &path);
+        report_saved(shot, path);
     }
     Ok(result)
 }

@@ -1,11 +1,14 @@
 mod app;
 mod capture;
 mod clipboard;
+mod editor;
 mod export;
 mod geometry;
 mod hotkey;
 mod overlay;
+mod renderer;
 mod selection;
+mod toolbar;
 
 use std::{path::Path, process::ExitCode};
 

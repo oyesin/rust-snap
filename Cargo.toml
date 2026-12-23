@@ -15,7 +15,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSColor", "NSFont", "NSPasteboard", "NSPasteboardItem", "NSSavePanel",
     "objc2-uniform-type-identifiers",
 ] }
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGContext", "CGDirectDisplay", "CGImage", "CGWindow"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDirectDisplay", "CGImage", "CGWindow"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSString", "NSEnumerator", "NSDateFormatter", "NSLocale", "NSFormatter", "NSURL"] }
 objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["std", "UTCoreTypes"] }
 objc2-screen-capture-kit = { version = "=0.3.2", default-features = false, features = ["std", "SCError", "SCScreenshotManager", "SCShareableContent", "SCStream", "block2", "objc2-core-graphics"] }

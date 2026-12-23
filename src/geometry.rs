@@ -104,6 +104,18 @@ impl PixelMapping {
         }
     }
 
+    // 仅用于标注输入。保留亚像素位置，拖出选区时将端点限制在图像边界。
+    pub fn local_pixel(self, point: Point, r: PixelRect) -> Point {
+        Point::new(
+            point.x * self.image.0 as f64 / self.overlay.width - r.x as f64,
+            point.y * self.image.1 as f64 / self.overlay.height - r.y as f64,
+        )
+        .clamped(Size {
+            width: r.width as f64,
+            height: r.height as f64,
+        })
+    }
+
     pub fn pixel_delta(self, anchor: Point, point: Point) -> (isize, isize) {
         let dx = (point.x - anchor.x) * self.image.0 as f64 / self.overlay.width;
         let dy = (point.y - anchor.y) * self.image.1 as f64 / self.overlay.height;

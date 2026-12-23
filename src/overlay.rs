@@ -2,12 +2,16 @@ use std::cell::{Cell, RefCell};
 
 use crate::{
     capture::Frame,
-    clipboard, export,
+    clipboard,
+    editor::Editor,
+    export,
     geometry::{PixelMapping, PixelRect, Point, Rect, Size},
+    renderer,
     selection::{Handle, Selection},
+    toolbar::{self, Action, Toolbar},
 };
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
+    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained,
     runtime::AnyObject,
 };
 use objc2_app_kit::{
@@ -22,14 +26,16 @@ use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 struct Frozen {
     image: Frame,
     selection: Cell<Selection>,
+    editor: RefCell<Editor>,
+    pressed: Cell<Option<Action>>,
     export_error: RefCell<Option<String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Action {
-    Copy,
-    Save,
-    Cancel,
+enum Pointer {
+    Down,
+    Drag,
+    Up,
 }
 
 fn shortcut(code: u16, flags: Modifiers) -> Option<Action> {
@@ -39,6 +45,7 @@ fn shortcut(code: u16, flags: Modifiers) -> Option<Action> {
         0x35 => Some(Action::Cancel),
         0x24 | 0x4c if modifiers.is_empty() => Some(Action::Copy),
         0x01 if modifiers == Modifiers::Command => Some(Action::Save), // kVK_ANSI_S
+        0x06 if modifiers == Modifiers::Command => Some(Action::Undo), // kVK_ANSI_Z
         _ => None,
     }
 }
@@ -50,6 +57,76 @@ enum Outcome {
 }
 
 impl Frozen {
+    fn new(image: Frame) -> Self {
+        Self {
+            image,
+            selection: Cell::default(),
+            editor: RefCell::default(),
+            pressed: Cell::default(),
+            export_error: RefCell::default(),
+        }
+    }
+
+    fn toolbar(&self, map: PixelMapping) -> Option<Toolbar> {
+        match self.selection.get() {
+            Selection::Selected(r) => Some(Toolbar::new(map.logical_rect(r), map.overlay)),
+            _ => None,
+        }
+    }
+
+    fn pointer(&self, event: Pointer, point: Point, map: PixelMapping) -> Option<Action> {
+        let hit = || self.toolbar(map).and_then(|bar| bar.hit(point));
+        if event == Pointer::Down {
+            self.pressed.set(hit());
+        }
+        // 工具栏可能覆盖选区。按下后独占整次手势，松开时仍在原按钮才触发。
+        if let Some(action) = self.pressed.get() {
+            if event == Pointer::Up {
+                self.pressed.set(None);
+                return (hit() == Some(action)).then_some(action);
+            }
+            return None;
+        }
+
+        let mut selection = self.selection.get();
+        let mut editor = self.editor.borrow_mut();
+        if editor.locked() {
+            let r = selection.pixels()?;
+            let local = map.local_pixel(point, r);
+            match event {
+                Pointer::Down if map.logical_rect(r).contains(point) => editor.begin(local),
+                Pointer::Down => (),
+                Pointer::Drag => editor.drag(local),
+                Pointer::Up => {
+                    editor.drag(local);
+                    editor.finish();
+                }
+            }
+        } else {
+            match event {
+                Pointer::Down => selection.down(point, map),
+                Pointer::Drag => selection.drag(point, map),
+                Pointer::Up => selection.up(point, map),
+            }
+            self.selection.set(selection);
+        }
+        None
+    }
+
+    fn draw_content(&self, cg: &CGContext, bounds: NSRect) {
+        CGContext::set_interpolation_quality(Some(cg), CGInterpolationQuality::None);
+        CGContext::draw_image(Some(cg), bounds, Some(&self.image));
+        if let Selection::Selected(pixels) = self.selection.get() {
+            let target = view_rect(bounds, mapping(bounds, &self.image).logical_rect(pixels));
+            renderer::draw(
+                cg,
+                target,
+                (pixels.width, pixels.height),
+                self.editor.borrow().preview(),
+            );
+        }
+    }
+
     fn export(
         &self,
         write: impl FnOnce(&export::Screenshot) -> Result<Outcome, String>,
@@ -59,7 +136,9 @@ impl Frozen {
         };
         // 按键也可能发生在拖动中。模态对话框会接管 mouseUp，固定当前预览以便取消后继续编辑。
         self.selection.set(Selection::Selected(pixels));
-        let shot = export::crop(&self.image, pixels)?;
+        self.pressed.set(None);
+        self.editor.borrow_mut().finish();
+        let shot = export::crop(&self.image, pixels, self.editor.borrow().annotations())?;
         write(&shot)
     }
 }
@@ -103,47 +182,56 @@ define_class!(
         fn accepts_first_mouse(&self, _: Option<&NSEvent>) -> bool { true }
 
         #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, event: &NSEvent) { self.pointer(event, Selection::down); }
+        fn mouse_down(&self, event: &NSEvent) { self.pointer(event, Pointer::Down); }
 
         #[unsafe(method(mouseDragged:))]
-        fn mouse_dragged(&self, event: &NSEvent) { self.pointer(event, Selection::drag); }
+        fn mouse_dragged(&self, event: &NSEvent) { self.pointer(event, Pointer::Drag); }
 
         #[unsafe(method(mouseUp:))]
-        fn mouse_up(&self, event: &NSEvent) { self.pointer(event, Selection::up); }
+        fn mouse_up(&self, event: &NSEvent) { self.pointer(event, Pointer::Up); }
 
         #[unsafe(method(drawRect:))]
         fn draw(&self, _: NSRect) {
             let Some(context) = NSGraphicsContext::currentContext() else { return };
             let cg = context.CGContext();
             let bounds = self.bounds();
-            CGContext::set_interpolation_quality(Some(&cg), CGInterpolationQuality::None);
-            CGContext::draw_image(Some(&cg), bounds, Some(&self.ivars().image));
-
-            let pixels = self.ivars().selection.get().pixels();
-            let preview = pixels.map(|r| mapping(bounds, &self.ivars().image).logical_rect(r));
+            let frozen = self.ivars();
+            frozen.draw_content(&cg, bounds);
+            let map = mapping(bounds, &frozen.image);
+            let pixels = frozen.selection.get().pixels();
+            let preview = pixels.map(|r| map.logical_rect(r));
             draw_mask(&cg, bounds, preview);
             if let (Some(rect), Some(pixels)) = (preview, pixels) {
-                draw_selection(&cg, bounds, rect);
-                let error = self.ivars().export_error.borrow().clone();
-                draw_label(&cg, bounds, rect, pixels, error.as_deref());
+                let bar = frozen.toolbar(map);
+                let locked = frozen.editor.borrow().locked();
+                let can_undo = !frozen.editor.borrow().annotations().is_empty();
+                draw_selection(&cg, bounds, rect, locked);
+                let error = frozen.export_error.borrow().clone();
+                draw_label(&cg, bounds, rect, pixels, error.as_deref(), bar);
+                if let Some(bar) = bar {
+                    toolbar::draw(&cg, view_rect(bounds, bar.rect), locked, can_undo, frozen.pressed.get());
+                }
             }
         }
     }
 );
 
 impl FrozenView {
-    fn pointer(&self, event: &NSEvent, update: fn(&mut Selection, Point, PixelMapping)) {
+    fn pointer(&self, event: &NSEvent, kind: Pointer) {
         let bounds = self.bounds();
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
-        let mut selection = self.ivars().selection.get();
-        update(
-            &mut selection,
+        let frozen = self.ivars();
+        frozen.export_error.take();
+        if let Some(action) = frozen.pointer(
+            kind,
             logical_point(bounds, point),
-            mapping(bounds, &self.ivars().image),
-        );
-        self.ivars().selection.set(selection);
-        self.ivars().export_error.take();
-        self.setNeedsDisplay(true);
+            mapping(bounds, &frozen.image),
+        ) {
+            // 保存框可能重入 AppKit，关闭会话也会卸载视图，处理完成前保留接收者。
+            self.retain().handle(action);
+        } else {
+            self.setNeedsDisplay(true);
+        }
     }
 
     fn save(&self, shot: &export::Screenshot) -> Result<Outcome, String> {
@@ -167,6 +255,14 @@ impl FrozenView {
         let mtm = self.mtm();
         self.ivars().export_error.take();
         let result = match action {
+            Action::Arrow => {
+                self.ivars().editor.borrow_mut().select_arrow();
+                Ok(Outcome::KeepOpen)
+            }
+            Action::Undo => {
+                self.ivars().editor.borrow_mut().undo();
+                Ok(Outcome::KeepOpen)
+            }
             Action::Cancel => return crate::app::end_session(mtm),
             Action::Copy => self.ivars().export(|shot| {
                 clipboard::copy(mtm, shot)?;
@@ -209,13 +305,16 @@ fn draw_mask(cg: &CGContext, bounds: NSRect, selection: Option<Rect>) {
     CGContext::eo_fill_path(Some(cg));
 }
 
-fn draw_selection(cg: &CGContext, bounds: NSRect, rect: Rect) {
+fn draw_selection(cg: &CGContext, bounds: NSRect, rect: Rect, locked: bool) {
     let border = view_rect(bounds, rect);
     CGContext::set_rgb_stroke_color(Some(cg), 0., 0., 0., 0.65);
     CGContext::stroke_rect_with_width(Some(cg), border, 3.);
     CGContext::set_rgb_stroke_color(Some(cg), 0.1, 0.8, 1., 1.);
     CGContext::stroke_rect_with_width(Some(cg), border, 1.5);
 
+    if locked {
+        return;
+    }
     CGContext::set_rgb_fill_color(Some(cg), 1., 1., 1., 1.);
     CGContext::set_rgb_stroke_color(Some(cg), 0., 0.43, 0.7, 1.);
     CGContext::set_line_width(Some(cg), 1.5);
@@ -236,7 +335,14 @@ fn size_label(pixels: PixelRect) -> String {
     format!("{} × {}", pixels.width, pixels.height)
 }
 
-fn draw_label(cg: &CGContext, bounds: NSRect, r: Rect, pixels: PixelRect, error: Option<&str>) {
+fn draw_label(
+    cg: &CGContext,
+    bounds: NSRect,
+    r: Rect,
+    pixels: PixelRect,
+    error: Option<&str>,
+    bar: Option<Toolbar>,
+) {
     let mut label = size_label(pixels);
     if let Some(message) = error {
         label.push_str("  ");
@@ -254,12 +360,21 @@ fn draw_label(cg: &CGContext, bounds: NSRect, r: Rect, pixels: PixelRect, error:
     let width = size.width.ceil() + 16.;
     let height = size.height.ceil() + 8.;
     let left = r.left.min(bounds.size.width - width).max(0.);
-    let top = if r.top >= height + 8. {
-        r.top - height - 8.
-    } else if r.bottom + height + 8. <= bounds.size.height {
-        r.bottom + 8.
+    let mut above = r.top;
+    let mut below = r.bottom;
+    if let Some(bar) = bar {
+        if bar.rect.bottom <= r.top {
+            above = bar.rect.top;
+        } else if bar.rect.top >= r.bottom {
+            below = bar.rect.bottom;
+        }
+    }
+    let top = if above >= height + 8. {
+        above - height - 8.
+    } else if below + height + 8. <= bounds.size.height {
+        below + 8.
     } else {
-        r.top + 8.
+        (r.top + 8.).min(bounds.size.height - height).max(0.)
     };
     let label = view_rect(
         bounds,
@@ -293,8 +408,9 @@ define_class!(
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             // Command 组合键会先经过 AppKit 的快捷键分派，可能不会到达 keyDown:。
-            if self.isKeyWindow() && shortcut(event.keyCode(), event.modifierFlags()) == Some(Action::Save) {
-                self.dispatch(event, Action::Save);
+            if self.isKeyWindow()
+                && let Some(action @ (Action::Save | Action::Undo)) = shortcut(event.keyCode(), event.modifierFlags()) {
+                self.dispatch(event, action);
                 true
             } else {
                 // SAFETY: 将其余快捷键按原签名交由 NSPanel 处理。
@@ -338,11 +454,7 @@ pub fn create(mtm: MainThreadMarker, image: Frame) -> Result<Retained<Panel>, St
         (CGImage::width(Some(&image)), CGImage::height(Some(&image))),
     )?;
     let bounds = NSRect::new(NSPoint::ZERO, frame.size);
-    let view = FrozenView::alloc(mtm).set_ivars(Frozen {
-        image,
-        selection: Cell::default(),
-        export_error: RefCell::default(),
-    });
+    let view = FrozenView::alloc(mtm).set_ivars(Frozen::new(image));
     // SAFETY: 对两个子类调用对应父类的指定初始化方法，窗口生命周期由 Retained 管理。
     let view: Retained<FrozenView> = unsafe { msg_send![super(view), initWithFrame: bounds] };
     let panel = Panel::alloc(mtm).set_ivars(());
@@ -403,7 +515,7 @@ mod tests {
         bitmap
     }
 
-    fn rgb(bitmap: &NSBitmapImageRep, x: isize, y: isize) -> [usize; 3] {
+    pub(super) fn rgb(bitmap: &NSBitmapImageRep, x: isize, y: isize) -> [usize; 3] {
         assert!((0..bitmap.pixelsWide()).contains(&x));
         assert!((0..bitmap.pixelsHigh()).contains(&y));
         assert!((3..=4).contains(&bitmap.samplesPerPixel()));
@@ -420,6 +532,9 @@ mod tests {
         assert_eq!(shortcut(0x4c, Modifiers::NumericPad), Some(Action::Copy));
         assert_eq!(shortcut(0x35, none), Some(Action::Cancel));
         assert_eq!(shortcut(0x01, Modifiers::Command), Some(Action::Save));
+        assert_eq!(shortcut(0x06, Modifiers::Command), Some(Action::Undo));
+        assert_eq!(shortcut(0x06, Modifiers::Command | Modifiers::Shift), None);
+        assert_eq!(shortcut(0x06, none), None);
         assert_eq!(shortcut(0x01, none), None);
         assert_eq!(shortcut(0x01, Modifiers::Command | Modifiers::Shift), None);
         assert_eq!(shortcut(0x24, Modifiers::Command), None);
@@ -433,11 +548,9 @@ mod tests {
     };
 
     fn frozen(selection: Selection) -> Frozen {
-        Frozen {
-            image: four_colors().CGImage().unwrap().into(),
-            selection: Cell::new(selection),
-            export_error: RefCell::default(),
-        }
+        let frame = Frozen::new(four_colors().CGImage().unwrap().into());
+        frame.selection.set(selection);
+        frame
     }
 
     #[test]
@@ -586,7 +699,7 @@ mod tests {
                 assert_eq!(drawn.size, NSSize::new(4., 1.5));
                 assert_eq!(size_label(pixels), "5 × 3");
 
-                let shot = export::crop(&image, pixels).unwrap();
+                let shot = export::crop(&image, pixels, &[]).unwrap();
                 let png = NSBitmapImageRep::initWithData(
                     NSBitmapImageRep::alloc(),
                     &NSData::with_bytes(&shot.png),
@@ -623,7 +736,7 @@ mod tests {
             assert_eq!(drawn.origin, NSPoint::new(2.4, 1.));
             assert_eq!(drawn.size, NSSize::new(4., 2.5));
             assert_eq!(size_label(pixels), "5 × 5");
-            let shot = export::crop(&image, pixels).unwrap();
+            let shot = export::crop(&image, pixels, &[]).unwrap();
             assert!(shot.png.starts_with(b"\x89PNG\r\n\x1a\n"));
             let png = NSBitmapImageRep::initWithData(
                 NSBitmapImageRep::alloc(),
@@ -654,3 +767,6 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+mod annotation_tests;
