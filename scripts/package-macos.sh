@@ -40,7 +40,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist"
-codesign --force --sign - --timestamp=none "$app"
+codesign --force --sign "${RUSTSNAP_SIGNING_IDENTITY--}" --timestamp=none "$app"
 codesign --verify --strict --verbose=2 "$app"
 
 if [[ -e dist/RustSnap.app ]]; then

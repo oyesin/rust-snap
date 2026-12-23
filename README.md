@@ -10,7 +10,9 @@
 ./scripts/package-macos.sh
 ```
 
-脚本构建本机架构的 Release 版本，按 [Apple App Bundle 布局](https://developer.apple.com/documentation/bundleresources/placing-content-in-a-bundle) 生成 `dist/RustSnap.app`，检查 Info.plist，执行本地 ad-hoc 签名并验证。版本取自 Cargo.toml。此包供本机使用，未做 Developer ID 签名或公证，无需更改系统安全策略。
+脚本构建本机架构的 Release 版本，按 [Apple App Bundle 布局](https://developer.apple.com/documentation/bundleresources/placing-content-in-a-bundle) 生成 `dist/RustSnap.app`，检查 Info.plist 并验证签名。版本取自 Cargo.toml。默认使用本地 ad-hoc 签名，应用包供本机使用。
+
+如果钥匙串中已有 Developer ID Application 证书和对应私钥，用 `security find-identity -v -p codesigning` 查看签名身份。每次打包时，将同一个身份的 SHA-1 指纹赋给 `RUSTSNAP_SIGNING_IDENTITY` 并执行 `./scripts/package-macos.sh`，可让新版沿用同一个签名身份。
 
 1. **安装**　用 Finder 把整个 `dist/RustSnap.app` 拖到「应用程序」，双击打开。也可以在 dist 内直接双击试用。菜单栏会显示取景框图标，悬停可见 RustSnap，启动时不打开窗口、不采集桌面。可关闭终端和 Zed。请避免同时运行开发版和安装版，以免快捷键冲突。
 2. **授权**　首次手动选择「截图」或按快捷键时，按系统提示在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」（部分系统为「屏幕录制」）允许 **RustSnap**，然后从菜单栏退出并重新打开应用。终端或 Zed 的授权可能无法沿用。
