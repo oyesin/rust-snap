@@ -1,8 +1,10 @@
 use crate::{
     capture,
     display::Display,
-    hotkey::HotKey,
+    hotkey::{HotKey, Shortcut},
     overlay::{self, Panel},
+    preferences::Preferences,
+    settings,
     window_detection::WindowSnapshot,
 };
 use dispatch2::DispatchQueue;
@@ -105,6 +107,84 @@ impl<T> Session<T> {
 thread_local! {
     static SESSION: RefCell<Session<Retained<Panel>>> = const {RefCell::new(Session{serial:0,state:State::Idle})};
     static HOTKEY: RefCell<Option<HotKey>> = const {RefCell::new(None)};
+    static PREFERENCES: RefCell<Option<Preferences>> = const {RefCell::new(None)};
+    static HOTKEY_WARNING: RefCell<Option<String>> = const {RefCell::new(None)};
+}
+
+fn initialize_hotkey(mtm: MainThreadMarker) {
+    let mut warnings = Vec::new();
+    let saved = match Preferences::open() {
+        Ok(preferences) => {
+            let saved = preferences.load();
+            PREFERENCES.set(Some(preferences));
+            match saved {
+                Ok(saved) => saved,
+                Err(error) => {
+                    warnings.push(error.to_owned());
+                    None
+                }
+            }
+        }
+        Err(error) => {
+            warnings.push(error.to_owned());
+            None
+        }
+    };
+
+    match HotKey::install(mtm) {
+        Ok(mut hotkey) => {
+            if let Some(saved) = saved.filter(|saved| *saved != Shortcut::DEFAULT)
+                && let Err(error) = hotkey.update(saved)
+            {
+                warnings.push(error);
+            }
+            if hotkey.active().is_none()
+                && let Err(error) = hotkey.update(Shortcut::DEFAULT)
+            {
+                warnings.push(error);
+            }
+            HOTKEY.set(Some(hotkey));
+        }
+        Err(error) => warnings.push(error),
+    }
+    if !warnings.is_empty() {
+        let warning = warnings.join("\n");
+        eprintln!("RustSnap：{warning}");
+        HOTKEY_WARNING.set(Some(warning));
+        DispatchQueue::main().exec_async(|| settings::open(MainThreadMarker::new().unwrap()));
+    }
+}
+
+pub fn shortcut_status() -> (Option<Shortcut>, Option<String>) {
+    (
+        HOTKEY.with_borrow(|hotkey| hotkey.as_ref().and_then(HotKey::active)),
+        HOTKEY_WARNING.with_borrow(Clone::clone),
+    )
+}
+
+pub fn apply_shortcut(mtm: MainThreadMarker, shortcut: Shortcut) -> Result<(), String> {
+    PREFERENCES.with_borrow_mut(|preferences| {
+        if preferences.is_none() {
+            *preferences = Some(Preferences::open()?);
+        }
+        HOTKEY.with_borrow_mut(|hotkey| {
+            if hotkey.is_none() {
+                *hotkey = Some(HotKey::install(mtm)?);
+            }
+            hotkey.as_mut().unwrap().update(shortcut)
+        })?;
+        preferences.as_ref().unwrap().save(shortcut);
+        HOTKEY_WARNING.set(None);
+        Ok(())
+    })
+}
+
+pub fn hotkey_pressed(mtm: MainThreadMarker, id: u32) {
+    if let Some(shortcut) = HOTKEY.with_borrow(|hotkey| hotkey.as_ref()?.matching(id))
+        && !settings::record_active(shortcut)
+    {
+        start(mtm);
+    }
 }
 
 pub fn start(mtm: MainThreadMarker) {
@@ -168,6 +248,9 @@ define_class!(
         #[unsafe(method(capture:))]
         fn capture(&self, _: &AnyObject) { start(self.mtm()); }
 
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _: &AnyObject) { settings::open(self.mtm()); }
+
         #[unsafe(method(screenParametersChanged:))]
         fn screen_parameters_changed(&self, _: &NSNotification) {
             if let Some(display) = SESSION.with_borrow(Session::target)
@@ -206,16 +289,17 @@ pub fn run() -> Result<(), String> {
         let actions: Retained<Actions> = unsafe { msg_send![Actions::alloc(mtm), init] };
         for (title, action) in [
             (ns_string!("截图"), sel!(capture:)),
+            (ns_string!("设置…"), sel!(openSettings:)),
             (ns_string!("退出"), sel!(quit:)),
         ] {
-            // SAFETY: 两个选择子均对应 Actions 上接收一个菜单项的实例方法。
+            // SAFETY: 选择子均对应 Actions 上接收一个菜单项的实例方法。
             unsafe {
                 menu.addItemWithTitle_action_keyEquivalent(title, Some(action), ns_string!(""))
                     .setTarget(Some(&actions));
             }
         }
         status.setMenu(Some(&menu));
-        HOTKEY.set(Some(HotKey::register(mtm)?));
+        initialize_hotkey(mtm);
         let notifications = NSNotificationCenter::defaultCenter();
         // SAFETY: 该 AppKit 通知在主线程分派，选择子接收一个通知对象。
         unsafe {
