@@ -1300,11 +1300,11 @@ fn window_preview_commits_a_frozen_crop_and_all_eight_handles_resize_it() {
         let (frame, map) = window_fixture();
         let center = Point::new(160., 100.);
         let rect = map.logical_rect(CROP);
-        assert!(frame.update_hover(Some(center)));
-        assert_eq!(frame.hovered_window.get(), Some(rect));
+        assert!(frame.update_hover(Some(center), map.overlay));
+        assert_eq!(frame.candidate.get(), Some(rect));
         assert!(frame.toolbar(map).is_none());
         assert!(frame.prepare_export().unwrap().is_none());
-        assert!(frame.update_hover(None));
+        assert!(frame.update_hover(None, map.overlay));
 
         let select = || {
             frame.pointer(Pointer::Down, center, map);
@@ -1313,8 +1313,8 @@ fn window_preview_commits_a_frozen_crop_and_all_eight_handles_resize_it() {
             assert_eq!(frame.selection.get(), Selection::Selected(CROP));
         };
         select();
-        assert_eq!(frame.hovered_window.get(), None);
-        assert!(!frame.update_hover(Some(Point::new(260., 100.))));
+        assert_eq!(frame.candidate.get(), None);
+        assert!(!frame.update_hover(Some(Point::new(260., 100.)), map.overlay));
         assert!(frame.toolbar(map).is_some());
         let (shot, pixels) = frame.prepare_export().unwrap().unwrap();
         assert_eq!(pixels, CROP);
@@ -1363,7 +1363,7 @@ fn window_drag_uses_the_original_anchor_even_after_returning_below_threshold() {
         frame.pointer(Pointer::Drag, near, map);
         assert_eq!(frame.selection.get(), Selection::Empty);
         frame.pointer(Pointer::Drag, Point::new(45., 50.), map);
-        assert_eq!(frame.hovered_window.get(), None);
+        assert_eq!(frame.candidate.get(), None);
         frame.pointer(Pointer::Up, near, map);
         assert_eq!(
             frame.selection.get(),
@@ -1374,22 +1374,133 @@ fn window_drag_uses_the_original_anchor_even_after_returning_below_threshold() {
                 height: 2
             })
         );
+    });
+}
 
-        frame.selection.set(Selection::Empty);
-        let empty = Point::new(5., 5.);
-        frame.pointer(Pointer::Down, empty, map);
-        frame.pointer(Pointer::Up, empty, map);
+#[test]
+fn fullscreen_candidate_on_window_miss_is_confirmed_only_on_click() {
+    autoreleasepool(|_| {
+        let (frame, map) = window_fixture();
+        let overlap = Point::new(160., 100.);
+        let blank = Point::new(5., 5.);
+        let full = PixelRect {
+            x: 0,
+            y: 0,
+            width: map.image.0,
+            height: map.image.1,
+        };
+
+        assert!(frame.update_hover(Some(overlap), map.overlay));
+        assert_eq!(frame.candidate.get(), Some(map.logical_rect(CROP)));
+        assert!(frame.update_hover(Some(blank), map.overlay));
+        assert_eq!(frame.candidate.get(), Some(map.logical_rect(full)));
+        assert!(!frame.update_hover(Some(Point::new(6., 6.)), map.overlay));
+        assert!(frame.toolbar(map).is_none());
+        assert!(frame.prepare_export().unwrap().is_none());
+
+        frame.pointer(Pointer::Down, blank, map);
         assert_eq!(frame.selection.get(), Selection::Empty);
-        frame.pointer(Pointer::Down, empty, map);
-        frame.pointer(Pointer::Up, Point::new(80., 90.), map);
-        assert_eq!(
-            frame.selection.get(),
-            Selection::Selected(PixelRect {
+        frame.pointer(Pointer::Up, blank, map);
+        assert_eq!(frame.selection.get(), Selection::Selected(full));
+        assert_eq!(frame.candidate.get(), None);
+        assert!(!frame.update_hover(Some(overlap), map.overlay));
+        assert!(frame.toolbar(map).is_some());
+
+        let (shot, pixels) = frame.prepare_export().unwrap().unwrap();
+        assert_eq!(pixels, full);
+        assert_eq!((shot.width, shot.height), map.image);
+        assert_eq!(shot.png, export::encode(&frame.image).unwrap().png);
+    });
+}
+
+#[test]
+fn fullscreen_candidate_drag_from_blank_space_starts_at_the_press_position() {
+    autoreleasepool(|_| {
+        for send_drag in [true, false] {
+            let (frame, map) = window_fixture();
+            let blank = Point::new(5., 5.);
+            let endpoint = Point::new(80., 90.);
+            let expected = PixelRect {
                 x: 10,
                 y: 10,
                 width: 150,
-                height: 170
-            })
-        );
+                height: 170,
+            };
+
+            frame.pointer(Pointer::Down, blank, map);
+            frame.pointer(Pointer::Drag, Point::new(7., 6.), map);
+            assert_eq!(frame.selection.get(), Selection::Empty);
+            assert!(frame.candidate.get().is_some());
+            if send_drag {
+                frame.pointer(Pointer::Drag, endpoint, map);
+                assert_eq!(frame.candidate.get(), None);
+                assert_eq!(frame.selection.get().pixels(), Some(expected));
+            }
+            frame.pointer(Pointer::Up, endpoint, map);
+            assert_eq!(frame.selection.get(), Selection::Selected(expected));
+            assert_eq!(frame.candidate.get(), None);
+        }
+    });
+}
+
+#[test]
+fn fullscreen_candidate_uses_only_the_session_display_with_mixed_scale_neighbors() {
+    autoreleasepool(|_| {
+        let left = NSRect::new(NSPoint::new(-320., -60.), NSSize::new(320., 240.));
+        let right = NSRect::new(NSPoint::ZERO, NSSize::new(480., 300.));
+        let crossing = NSRect::new(NSPoint::new(-20., 30.), NSSize::new(60., 70.));
+        let mut left_frame = fixture();
+        let right_image = renderer::crop_image(
+            &left_frame.image,
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 480,
+                height: 300,
+            },
+        )
+        .unwrap();
+        let mut right_frame = Frozen::new(right_image, WindowSnapshot::default());
+
+        for (frame, screen, window, neighbor, expected) in [
+            (
+                &mut left_frame,
+                left,
+                Point::new(310., 100.),
+                Point::new(320., 100.),
+                (640, 480),
+            ),
+            (
+                &mut right_frame,
+                right,
+                Point::new(10., 40.),
+                Point::new(-1., 40.),
+                (480, 300),
+            ),
+        ] {
+            let map = mapping(screen, &frame.image);
+            frame.windows = WindowSnapshot::from_bounds(screen, map.overlay, [crossing]);
+            let blank = Point::new(100., 100.);
+            let full = PixelRect {
+                x: 0,
+                y: 0,
+                width: expected.0,
+                height: expected.1,
+            };
+            let full_rect = map.logical_rect(full);
+
+            assert!(frame.update_hover(Some(window), map.overlay));
+            let clipped_window = frame.windows.hit(window).unwrap();
+            assert_eq!(frame.candidate.get(), Some(clipped_window));
+            assert_ne!(clipped_window, full_rect);
+            assert!(frame.update_hover(Some(blank), map.overlay));
+            assert_eq!(frame.candidate.get(), Some(full_rect));
+            assert!(frame.update_hover(Some(neighbor), map.overlay));
+            assert_eq!(frame.candidate.get(), None);
+
+            frame.pointer(Pointer::Down, blank, map);
+            frame.pointer(Pointer::Up, blank, map);
+            assert_eq!(frame.selection.get(), Selection::Selected(full));
+        }
     });
 }

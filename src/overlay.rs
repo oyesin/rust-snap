@@ -7,7 +7,7 @@ use crate::{
     display::{Display, logical_point, mapping, view_rect},
     editor::{Editor, annotation::Annotation},
     export,
-    geometry::{PixelMapping, PixelRect, Point, Rect},
+    geometry::{PixelMapping, PixelRect, Point, Rect, Size},
     renderer,
     selection::{Handle, Selection},
     toolbar::{Action, Toolbar},
@@ -29,8 +29,8 @@ use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 struct Frozen {
     image: Frame,
     windows: WindowSnapshot,
-    hovered_window: Cell<Option<Rect>>,
-    window_press: Cell<Option<Point>>,
+    candidate: Cell<Option<Rect>>,
+    candidate_press: Cell<Option<Point>>,
     selection: Cell<Selection>,
     editor: RefCell<Editor>,
     preview_base: RefCell<Option<PreviewBase>>,
@@ -40,7 +40,7 @@ struct Frozen {
     save_panel: RefCell<Option<Retained<NSSavePanel>>>,
 }
 
-const WINDOW_DRAG_THRESHOLD: f64 = 4.;
+const SELECTION_DRAG_THRESHOLD: f64 = 4.;
 
 struct PreviewBase {
     selection: PixelRect,
@@ -79,8 +79,8 @@ impl Frozen {
         Self {
             image,
             windows,
-            hovered_window: Cell::default(),
-            window_press: Cell::default(),
+            candidate: Cell::default(),
+            candidate_press: Cell::default(),
             selection: Cell::default(),
             editor: RefCell::default(),
             preview_base: RefCell::default(),
@@ -91,30 +91,40 @@ impl Frozen {
         }
     }
 
-    fn update_hover(&self, point: Option<Point>) -> bool {
-        if self.selection.get() != Selection::Empty || self.window_press.get().is_some() {
+    fn update_hover(&self, point: Option<Point>, overlay: Size) -> bool {
+        if self.selection.get() != Selection::Empty || self.candidate_press.get().is_some() {
             return false;
         }
-        let hovered = point.and_then(|point| self.windows.hit(point));
-        self.hovered_window.replace(hovered) != hovered
+        // 右、下边界属于遮罩外。目标显示器的范围来自当前会话的视图尺寸。
+        let candidate = point
+            .filter(|p| (0. ..overlay.width).contains(&p.x) && (0. ..overlay.height).contains(&p.y))
+            .map(|p| {
+                self.windows.hit(p).unwrap_or(Rect {
+                    left: 0.,
+                    top: 0.,
+                    right: overlay.width,
+                    bottom: overlay.height,
+                })
+            });
+        self.candidate.replace(candidate) != candidate
     }
 
     fn select_region(&self, event: Pointer, point: Point, map: PixelMapping) {
         let mut selection = self.selection.get();
         if event == Pointer::Down {
-            self.update_hover(Some(point));
-            if self.hovered_window.get().is_some() {
-                self.window_press.set(Some(point));
+            self.update_hover(Some(point), map.overlay);
+            if self.candidate.get().is_some() {
+                self.candidate_press.set(Some(point));
                 return;
             }
         }
-        if let Some(anchor) = self.window_press.get() {
+        if let Some(anchor) = self.candidate_press.get() {
             let distance = (point.x - anchor.x).hypot(point.y - anchor.y);
-            if distance <= WINDOW_DRAG_THRESHOLD {
+            if distance <= SELECTION_DRAG_THRESHOLD {
                 if event == Pointer::Up {
-                    self.window_press.set(None);
+                    self.candidate_press.set(None);
                     if let Some(pixels) = self
-                        .hovered_window
+                        .candidate
                         .take()
                         .and_then(|rect| rect.pixels(map.overlay, map.image))
                     {
@@ -123,9 +133,9 @@ impl Frozen {
                 }
                 return;
             }
-            // 超过阈值后从最初按下处开始框选，回拖也不会变回窗口单击。
-            self.window_press.set(None);
-            self.hovered_window.set(None);
+            // 超过阈值后从最初按下处开始框选，回拖也不会确认候选选区。
+            self.candidate_press.set(None);
+            self.candidate.set(None);
             selection.down(anchor, map);
         }
         match event {
@@ -135,7 +145,7 @@ impl Frozen {
         }
         self.selection.set(selection);
         if event == Pointer::Up {
-            self.update_hover(Some(point));
+            self.update_hover(Some(point), map.overlay);
         }
     }
 
@@ -368,17 +378,13 @@ define_class!(
         fn mouse_up(&self, event: &NSEvent) { self.pointer(event, Pointer::Up); }
 
         #[unsafe(method(mouseMoved:))]
-        fn mouse_moved(&self, event: &NSEvent) { self.hover_at(event.locationInWindow()); }
+        fn mouse_moved(&self, event: &NSEvent) { self.hover_at(Some(event.locationInWindow())); }
 
         #[unsafe(method(mouseEntered:))]
-        fn mouse_entered(&self, event: &NSEvent) { self.hover_at(event.locationInWindow()); }
+        fn mouse_entered(&self, event: &NSEvent) { self.hover_at(Some(event.locationInWindow())); }
 
         #[unsafe(method(mouseExited:))]
-        fn mouse_exited(&self, _: &NSEvent) {
-            if self.ivars().update_hover(None) {
-                self.setNeedsDisplay(true);
-            }
-        }
+        fn mouse_exited(&self, _: &NSEvent) { self.hover_at(None); }
 
         #[unsafe(method(drawRect:))]
         fn draw(&self, _: NSRect) {
@@ -390,7 +396,7 @@ define_class!(
             let map = mapping(bounds, &frozen.image);
             let pixels = frozen.selection.get().pixels();
             let preview = pixels.map(|r| map.logical_rect(r));
-            let hover = frozen.hovered_window.get();
+            let hover = frozen.candidate.get();
             draw_mask(&cg, bounds, preview.or(hover));
             if let (Some(rect), Some(pixels)) = (preview, pixels) {
                 let bar = frozen.toolbar(map);
@@ -410,12 +416,14 @@ define_class!(
 );
 
 impl FrozenView {
-    fn hover_at(&self, point: NSPoint) {
-        let point = self.convertPoint_fromView(point, None);
-        if self
-            .ivars()
-            .update_hover(Some(logical_point(self.bounds(), point)))
-        {
+    fn hover_at(&self, point: Option<NSPoint>) {
+        let bounds = self.bounds();
+        let point = point.map(|p| logical_point(bounds, self.convertPoint_fromView(p, None)));
+        let overlay = Size {
+            width: bounds.size.width,
+            height: bounds.size.height,
+        };
+        if self.ivars().update_hover(point, overlay) {
             self.setNeedsDisplay(true);
         }
     }
@@ -710,7 +718,7 @@ impl Panel {
             .contentView()
             .and_then(|v| v.downcast::<FrozenView>().ok())
         {
-            view.hover_at(self.mouseLocationOutsideOfEventStream());
+            view.hover_at(Some(self.mouseLocationOutsideOfEventStream()));
         }
     }
 
@@ -992,6 +1000,27 @@ mod tests {
             assert_eq!(rgb(&bitmap, 0, 1), [153, 0, 0]);
             assert_eq!(rgb(&bitmap, 9, 2), [0, 153, 0]);
             assert_eq!(rgb(&bitmap, 1, 6), [0, 0, 153]);
+        });
+    }
+
+    #[test]
+    fn fullscreen_candidate_draws_all_four_edges_without_dimming_the_interior() {
+        autoreleasepool(|_| {
+            let bitmap = four_colors();
+            let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap).unwrap();
+            let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(10., 8.));
+            let map = mapping(bounds, &bitmap.CGImage().unwrap());
+            let frame = frozen(Selection::Empty);
+            frame.update_hover(Some(Point::new(3., 3.)), map.overlay);
+            let candidate = frame.candidate.get().unwrap();
+            let cg = context.CGContext();
+            draw_mask(&cg, bounds, Some(candidate));
+            draw_border(&cg, bounds, candidate);
+
+            assert_eq!(rgb(&bitmap, 3, 3), RED);
+            for (x, y, source) in [(3, 0, RED), (3, 7, BLUE), (0, 3, RED), (9, 3, GREEN)] {
+                assert_ne!(rgb(&bitmap, x, y), source, "edge pixel ({x}, {y})");
+            }
         });
     }
 
