@@ -656,6 +656,14 @@ define_class!(
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key(&self) -> bool { true }
 
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            // AppKit 也会把移动事件交给第一响应者，冻结面板默认是第一响应者。
+            if let Some(view) = self.contentView().and_then(|v| v.downcast::<FrozenView>().ok()) {
+                view.hover_at(Some(event.locationInWindow()));
+            }
+        }
+
         #[unsafe(method(constrainFrameRect:toScreen:))]
         fn constrain_frame(&self, frame: NSRect, _: Option<&NSScreen>) -> NSRect {
             // 冻结画面需要覆盖完整屏幕，包括菜单栏和 Dock。

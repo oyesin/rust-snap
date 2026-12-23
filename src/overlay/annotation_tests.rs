@@ -1378,6 +1378,43 @@ fn window_drag_uses_the_original_anchor_even_after_returning_below_threshold() {
 }
 
 #[test]
+fn hover_switches_from_fullscreen_to_both_windows_and_back_before_click() {
+    autoreleasepool(|_| {
+        let (frame, map) = window_fixture();
+        let desktop = Point::new(5., 5.);
+        let window_a = Point::new(30., 30.);
+        let window_b = Point::new(260., 100.);
+        let full = PixelRect {
+            x: 0,
+            y: 0,
+            width: map.image.0,
+            height: map.image.1,
+        };
+        let fullscreen = map.logical_rect(full);
+        let second_window = Rect::between(Point::new(125., 70.), Point::new(285., 190.));
+
+        for (point, candidate) in [
+            (desktop, fullscreen),
+            (window_a, map.logical_rect(CROP)),
+            (window_b, second_window),
+            (desktop, fullscreen),
+        ] {
+            assert!(frame.update_hover(Some(point), map.overlay));
+            assert_eq!(frame.candidate.get(), Some(candidate));
+            assert_eq!(frame.selection.get(), Selection::Empty);
+        }
+
+        frame.pointer(Pointer::Down, desktop, map);
+        assert_eq!(frame.selection.get(), Selection::Empty);
+        frame.pointer(Pointer::Up, desktop, map);
+        assert_eq!(frame.selection.get(), Selection::Selected(full));
+        assert_eq!(frame.candidate.get(), None);
+        assert!(!frame.update_hover(Some(window_a), map.overlay));
+        assert_eq!(frame.selection.get(), Selection::Selected(full));
+    });
+}
+
+#[test]
 fn fullscreen_candidate_on_window_miss_is_confirmed_only_on_click() {
     autoreleasepool(|_| {
         let (frame, map) = window_fixture();

@@ -7,7 +7,7 @@ edition = "2024"
 block2 = "0.6.2"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-    "std", "NSApplication", "NSRunningApplication", "NSButton", "NSControl",
+    "std", "NSApplication", "NSRunningApplication", "libc", "NSButton", "NSControl",
     "NSEvent", "NSGraphics", "NSGraphicsContext", "NSMenu", "NSMenuItem",
     "NSPanel", "NSTrackingArea", "NSResponder", "NSScreen", "NSStatusBar", "NSStatusBarButton",
     "NSStatusItem", "NSView", "NSWindow", "objc2-core-foundation", "NSBitmapImageRep",

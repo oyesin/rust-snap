@@ -4,6 +4,7 @@ use crate::{
     display::Display,
     geometry::{Point, Rect, Size},
 };
+use objc2_app_kit::NSRunningApplication;
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect,
 };
@@ -12,6 +13,7 @@ use objc2_core_graphics::{
     CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowAlpha,
     kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerName, kCGWindowOwnerPID,
 };
+use objc2_foundation::ns_string;
 
 #[derive(Debug, Default)]
 pub struct WindowSnapshot {
@@ -30,7 +32,12 @@ impl WindowSnapshot {
         };
         // SAFETY: Quartz 返回的数组元素是 CFDictionary，均为有效的 CFType。
         let windows = unsafe { CFRetained::cast_unchecked::<CFArray<CFType>>(windows) };
-        let own_pid = std::process::id();
+        // 程序坞的名称随系统语言变化，其全屏窗口可能排在普通窗口之前。
+        let dock = NSRunningApplication::runningApplicationsWithBundleIdentifier(ns_string!(
+            "com.apple.dock"
+        ));
+        let mut excluded_pids = vec![std::process::id()];
+        excluded_pids.extend(dock.iter().map(|app| app.processIdentifier() as u32));
         let normal = CGWindowLevelForKey(CGWindowLevelKey::NormalWindowLevelKey);
         let bounds = windows.iter().filter_map(|window| {
             let info = window.downcast_ref::<CFDictionary>()?;
@@ -48,7 +55,7 @@ impl WindowSnapshot {
             let layer = value::<CFNumber>(info, layer)?.as_i32()?;
             let alpha = value::<CFNumber>(info, alpha)?.as_f64()?;
             let owner = value::<CFString>(info, owner).map(ToString::to_string);
-            if !is_candidate(pid, own_pid, layer, normal, alpha, owner.as_deref()) {
+            if !is_candidate(pid, &excluded_pids, layer, normal, alpha, owner.as_deref()) {
                 return None;
             }
             let bounds = value::<CFDictionary>(info, bounds)?;
@@ -115,14 +122,14 @@ fn valid_bounds(rect: CGRect) -> bool {
 
 fn is_candidate(
     pid: u32,
-    own_pid: u32,
+    excluded_pids: &[u32],
     layer: i32,
     normal: i32,
     alpha: f64,
     owner: Option<&str>,
 ) -> bool {
     // 保留应用自己的浮动面板和模态对话框。窗口标题可能缺失，不用于筛选。
-    pid != own_pid
+    !excluded_pids.contains(&pid)
         && pid != 0
         && layer >= normal
         && alpha.is_finite()
@@ -242,16 +249,55 @@ mod tests {
     }
 
     #[test]
+    fn localized_dock_does_not_cover_normal_windows() {
+        let screen = rect(0., 0., 1920., 1080.);
+        let dock_pid = 10;
+        let windows = [
+            (dock_pid, "程序坞", 20, screen),
+            (11, "Zed", 0, rect(165., 32., 1291., 864.)),
+            (12, "ChatGPT", 0, rect(204., 30., 1512., 882.)),
+        ];
+        let bounds = windows
+            .into_iter()
+            .filter_map(|(pid, owner, layer, bounds)| {
+                is_candidate(pid, &[42, dock_pid], layer, 0, 1., Some(owner)).then_some(bounds)
+            });
+        let snapshot = WindowSnapshot::from_bounds(
+            screen,
+            Size {
+                width: 1920.,
+                height: 1080.,
+            },
+            bounds,
+        );
+        assert_eq!(
+            snapshot.hit(Point::new(858., 790.)),
+            Some(Rect::between(
+                Point::new(165., 32.),
+                Point::new(1456., 896.)
+            ))
+        );
+        assert_eq!(
+            snapshot.hit(Point::new(1600., 500.)),
+            Some(Rect::between(
+                Point::new(204., 30.),
+                Point::new(1716., 912.)
+            ))
+        );
+        assert_eq!(snapshot.hit(Point::new(50., 500.)), None);
+    }
+
+    #[test]
     fn filtering_keeps_normal_windows_and_untitled_dialogs() {
         const US: u32 = 42;
         const APP: u32 = 7;
-        assert!(is_candidate(APP, US, 0, 0, 1., Some("Finder")));
-        assert!(is_candidate(APP, US, 8, 0, 1., None));
-        assert!(!is_candidate(US, US, 0, 0, 1., None));
-        assert!(!is_candidate(APP, US, -1, 0, 1., Some("Finder")));
-        assert!(!is_candidate(APP, US, 0, 0, 0., None));
+        assert!(is_candidate(APP, &[US], 0, 0, 1., Some("Finder")));
+        assert!(is_candidate(APP, &[US], 8, 0, 1., None));
+        assert!(!is_candidate(US, &[US], 0, 0, 1., None));
+        assert!(!is_candidate(APP, &[US], -1, 0, 1., Some("Finder")));
+        assert!(!is_candidate(APP, &[US], 0, 0, 0., None));
         for owner in ["Dock", "Window Server", "ControlCenter", "SystemUIServer"] {
-            assert!(!is_candidate(APP, US, 0, 0, 1., Some(owner)));
+            assert!(!is_candidate(APP, &[US], 0, 0, 1., Some(owner)));
         }
     }
 }
