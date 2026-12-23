@@ -36,6 +36,7 @@ struct Frozen {
     preview_base: RefCell<Option<PreviewBase>>,
     input: RefCell<Option<input::Input>>,
     pressed: Cell<Option<Action>>,
+    cursor: Cell<Option<Point>>,
     export_error: RefCell<Option<String>>,
     save_panel: RefCell<Option<Retained<NSSavePanel>>>,
 }
@@ -86,6 +87,7 @@ impl Frozen {
             preview_base: RefCell::default(),
             input: RefCell::default(),
             pressed: Cell::default(),
+            cursor: Cell::default(),
             export_error: RefCell::default(),
             save_panel: RefCell::default(),
         }
@@ -161,6 +163,7 @@ impl Frozen {
     }
 
     fn pointer(&self, event: Pointer, point: Point, map: PixelMapping) -> Option<Action> {
+        self.cursor.set(Some(point));
         let hit = || self.toolbar(map).and_then(|bar| bar.hit(point));
         if event == Pointer::Down {
             self.pressed.set(hit());
@@ -406,7 +409,8 @@ define_class!(
                 draw_label(&cg, bounds, rect, pixels, error.as_deref().or(preview_error.as_deref()), bar);
                 frozen.draw_input_frame(&cg);
                 if let Some(bar) = bar {
-                    bar.draw(&cg, |r| view_rect(bounds, r), &editor, frozen.pressed.get());
+                    let hovered = frozen.cursor.get().and_then(|p| bar.hit(p));
+                    bar.draw(&cg, |r| view_rect(bounds, r), &editor, frozen.pressed.get(), hovered);
                 }
             } else if let Some(rect) = hover {
                 draw_border(&cg, bounds, rect);
@@ -423,7 +427,14 @@ impl FrozenView {
             width: bounds.size.width,
             height: bounds.size.height,
         };
-        if self.ivars().update_hover(point, overlay) {
+        let frozen = self.ivars();
+        let previous = frozen.cursor.replace(point);
+        if let Some(bar) = frozen.toolbar(mapping(bounds, &frozen.image)) {
+            let hit = |p| bar.hit(p);
+            if previous.and_then(hit) != point.and_then(hit) {
+                self.setNeedsDisplay(true);
+            }
+        } else if frozen.update_hover(point, overlay) {
             self.setNeedsDisplay(true);
         }
     }

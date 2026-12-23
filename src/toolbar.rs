@@ -2,7 +2,7 @@ use objc2::runtime::AnyObject;
 use objc2_app_kit::{
     NSColor, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSStringDrawing,
 };
-use objc2_core_graphics::CGContext;
+use objc2_core_graphics::{CGContext, CGLineCap, CGLineJoin};
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 
 use crate::{
@@ -31,16 +31,6 @@ pub enum Action {
 }
 
 impl Action {
-    fn width(self) -> f64 {
-        match self {
-            Self::Color(_) => 28.,
-            Self::Width(_) | Self::FontSize(_) | Self::MosaicSize(_) => 32.,
-            Self::Tool(Tool::Mosaic) => 56.,
-            Self::Tool(_) => 36.,
-            _ => 48.,
-        }
-    }
-
     fn selected(self, editor: &Editor) -> bool {
         match self {
             Self::Tool(tool) => editor.tool() == Some(tool),
@@ -64,12 +54,12 @@ const TOOLS: Group = &[
     (Action::Tool(Tool::Blackout), "遮盖"),
 ];
 const COLORS: Group = &[
-    (Action::Color(Color::Red), ""),
-    (Action::Color(Color::Yellow), ""),
-    (Action::Color(Color::Green), ""),
-    (Action::Color(Color::Blue), ""),
-    (Action::Color(Color::White), ""),
-    (Action::Color(Color::Black), ""),
+    (Action::Color(Color::Red), "红色"),
+    (Action::Color(Color::Yellow), "黄色"),
+    (Action::Color(Color::Green), "绿色"),
+    (Action::Color(Color::Blue), "蓝色"),
+    (Action::Color(Color::White), "白色"),
+    (Action::Color(Color::Black), "黑色"),
 ];
 const WIDTHS: Group = &[
     (Action::Width(LineWidth::Thin), "细"),
@@ -102,15 +92,11 @@ const DRAWING: &[Group] = &[TOOLS, COLORS, WIDTHS, HISTORY, FINISH];
 const TEXT: &[Group] = &[TOOLS, COLORS, SIZES, HISTORY, FINISH];
 const MOSAIC: &[Group] = &[TOOLS, MOSAIC_SIZES, HISTORY, FINISH];
 const BLACKOUT: &[Group] = &[TOOLS, HISTORY, FINISH];
+const BUTTON: f64 = 32.;
 const GAP: f64 = 10.;
 
 fn row_width(groups: &[Group]) -> f64 {
-    groups
-        .iter()
-        .copied()
-        .flatten()
-        .map(|(action, _)| action.width())
-        .sum()
+    groups.iter().map(|g| g.len()).sum::<usize>() as f64 * BUTTON
 }
 
 fn rows(mut groups: &'static [Group], limit: f64) -> impl Iterator<Item = &'static [Group]> {
@@ -143,6 +129,7 @@ pub struct Toolbar {
     pub rect: Rect,
     groups: &'static [Group],
     row_limit: f64,
+    screen: Size,
 }
 
 impl Toolbar {
@@ -158,12 +145,7 @@ impl Toolbar {
             }
         };
         // 组间换行。适度收紧按钮间距，给选区留出更多垂直空间。
-        let full_width = row_width(groups);
-        let row_limit = if screen.width >= full_width * 0.82 {
-            full_width
-        } else {
-            screen.width * 1.4
-        };
+        let row_limit = screen.width * 1.3;
         let (count, width) = rows(groups, row_limit)
             .map(row_width)
             .fold((0, 0.0_f64), |(count, max), width| {
@@ -189,6 +171,7 @@ impl Toolbar {
             },
             groups,
             row_limit,
+            screen,
         }
     }
 
@@ -200,12 +183,14 @@ impl Toolbar {
         for (row, groups) in rows(self.groups, self.row_limit).enumerate() {
             let top = r.top + row as f64 * height;
             let width = row_width(groups);
+            let span = width.min(r.right - r.left);
             let mut offset = 0.;
-            let mut left = r.left;
+            let start = r.left + (r.right - r.left - span) / 2.;
+            let mut left = start;
             for (group, &items) in groups.iter().enumerate() {
                 for (index, &(action, title)) in items.iter().enumerate() {
-                    offset += action.width();
-                    let right = r.left + (r.right - r.left) * (offset / width);
+                    offset += BUTTON;
+                    let right = start + span * (offset / width);
                     buttons.push(Button {
                         action,
                         title,
@@ -240,11 +225,19 @@ impl Toolbar {
         to_view: impl Fn(Rect) -> NSRect,
         editor: &Editor,
         pressed: Option<Action>,
+        hovered: Option<Action>,
     ) {
         CGContext::set_rgb_fill_color(Some(cg), 0.09, 0.10, 0.13, 0.97);
-        fill_rounded(cg, to_view(self.rect), 10.);
+
         let font = NSFont::boldSystemFontOfSize(13.);
-        for button in self.buttons() {
+        let buttons = self.buttons();
+        // 短行两侧保持透明，避免工具栏背景覆盖可操作的选区。
+        for row in buttons.chunk_by(|a, b| a.rect.top == b.rect.top) {
+            let mut area = row[0].rect;
+            area.right = row[row.len() - 1].rect.right;
+            fill_rounded(cg, to_view(area), 8.);
+        }
+        for button in &buttons {
             let action = button.action;
             let frame = to_view(button.rect);
             let (x, y) = (frame.origin.x, frame.origin.y);
@@ -258,51 +251,188 @@ impl Toolbar {
             }
             let disabled = (action == Action::Undo && !editor.can_undo())
                 || (action == Action::Redo && !editor.can_redo());
-            let down = pressed == Some(action) && !disabled;
+            let hover = hovered == Some(action) && !disabled;
+            let down = pressed == Some(action) && hover;
             let selected = action.selected(editor);
-            if let Action::Color(color) = action {
-                draw_swatch(cg, frame, color, selected, down);
-                continue;
-            }
-            if selected || down || matches!(action, Action::Copy | Action::ConfirmText) {
-                let (r, g, b) = if down {
-                    (0.23, 0.29, 0.36)
-                } else if selected {
-                    (0.19, 0.36, 0.53)
-                } else {
-                    (0.04, 0.40, 0.78)
-                };
+            let primary = matches!(action, Action::Copy | Action::ConfirmText);
+            let background = match (down, selected, primary, hover) {
+                (true, ..) => Some((0.16, 0.28, 0.42)),
+                (_, true, _, true) => Some((0.23, 0.47, 0.68)),
+                (_, true, ..) => Some((0.15, 0.36, 0.57)),
+                (_, _, true, true) => Some((0.08, 0.51, 0.93)),
+                (_, _, true, _) => Some((0.04, 0.40, 0.78)),
+                (_, _, _, true) => Some((0.24, 0.26, 0.30)),
+                _ => None,
+            };
+            if let Some((r, g, b)) = background {
                 CGContext::set_rgb_fill_color(Some(cg), r, g, b, 1.);
                 fill_rounded(
                     cg,
                     NSRect::new(
-                        NSPoint::new(x + 4., y + 4.),
-                        NSSize::new(width - 8., height - 8.),
+                        NSPoint::new(x + 2., y + 3.),
+                        NSSize::new(width - 4., height - 6.),
                     ),
-                    6.,
+                    7.,
                 );
             }
-            let text = NSString::from_str(button.title);
-            let color = if disabled {
-                NSColor::grayColor()
+            if let Action::Color(color) = action {
+                draw_swatch(cg, frame, color, selected, down);
+                continue;
+            }
+            if !matches!(
+                action,
+                Action::Width(_) | Action::FontSize(_) | Action::MosaicSize(_)
+            ) {
+                draw_icon(cg, frame, action, disabled);
+                continue;
+            }
+            draw_title(frame, button.title, &font);
+        }
+        if pressed.is_none()
+            && let Some(button) = buttons.iter().find(|b| Some(b.action) == hovered)
+        {
+            let width = 60.;
+            let height = 26.;
+            let left = ((button.rect.left + button.rect.right - width) / 2.)
+                .clamp(0., (self.screen.width - width).max(0.));
+            let top = if self.rect.top >= height + 5. {
+                self.rect.top - height - 5.
             } else {
-                NSColor::whiteColor()
+                (self.rect.bottom + 5.).min(self.screen.height - height)
             };
-            // SAFETY: 属性键分别对应 NSFont 和 NSColor，使用当前 NSView 绘图上下文。
-            let attrs = NSDictionary::<NSString, AnyObject>::from_slices(
-                &unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] },
-                &[&*font, &*color],
-            );
-            let size = unsafe { text.sizeWithAttributes(Some(&attrs)) };
-            let origin = NSPoint::new(
-                x + (width - size.width) / 2.,
-                y + (height - size.height) / 2.,
-            );
-            unsafe { text.drawAtPoint_withAttributes(origin, Some(&attrs)) };
+            let frame = to_view(Rect {
+                left,
+                top,
+                right: left + width,
+                bottom: top + height,
+            });
+            CGContext::set_rgb_fill_color(Some(cg), 0.07, 0.08, 0.1, 0.98);
+            fill_rounded(cg, frame, 6.);
+            let title = match button.action {
+                Action::Width(_) => format!("{}线", button.title),
+                Action::FontSize(_) => format!("{}号字", button.title),
+                Action::MosaicSize(_) => format!("{}色块", button.title),
+                _ => button.title.to_owned(),
+            };
+            draw_title(frame, &title, &font);
         }
     }
 }
 
+fn draw_title(frame: NSRect, title: &str, font: &NSFont) {
+    let text = NSString::from_str(title);
+    let color = NSColor::whiteColor();
+    // SAFETY: 属性键对应 NSFont 和 NSColor，使用当前视图的绘图上下文。
+    let attrs = NSDictionary::<NSString, AnyObject>::from_slices(
+        &unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] },
+        &[font, &*color],
+    );
+    let size = unsafe { text.sizeWithAttributes(Some(&attrs)) };
+    let origin = NSPoint::new(
+        frame.origin.x + (frame.size.width - size.width) / 2.,
+        frame.origin.y + (frame.size.height - size.height) / 2.,
+    );
+    unsafe { text.drawAtPoint_withAttributes(origin, Some(&attrs)) };
+}
+
+// 20 pt 画布，左上原点。路径直接在视图的 backing scale 下栅格化。
+fn draw_icon(context: &CGContext, frame: NSRect, action: Action, disabled: bool) {
+    let cg = Some(context);
+    CGContext::save_g_state(cg);
+    CGContext::translate_ctm(
+        cg,
+        (frame.origin.x + frame.size.width / 2.).round() - 10.,
+        (frame.origin.y + frame.size.height / 2.).round() + 10.,
+    );
+    CGContext::scale_ctm(cg, 1., -1.);
+    CGContext::set_line_width(cg, 1.8);
+    CGContext::set_line_cap(cg, CGLineCap::Round);
+    CGContext::set_line_join(cg, CGLineJoin::Round);
+    CGContext::set_rgb_stroke_color(cg, 1., 1., 1., if disabled { 0.36 } else { 1. });
+    CGContext::set_rgb_fill_color(cg, 1., 1., 1., 1.);
+    let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+    let line = |points: &[(f64, f64)]| {
+        CGContext::move_to_point(cg, points[0].0, points[0].1);
+        for &(x, y) in &points[1..] {
+            CGContext::add_line_to_point(cg, x, y);
+        }
+        CGContext::stroke_path(cg);
+    };
+    match action {
+        Action::Tool(Tool::Arrow) => {
+            line(&[(3., 17.), (17., 3.)]);
+            line(&[(7., 3.), (17., 3.), (17., 13.)]);
+        }
+        Action::Tool(Tool::Rectangle) => CGContext::stroke_rect(cg, rect(2., 4., 16., 12.)),
+        Action::Tool(Tool::Ellipse) => {
+            CGContext::stroke_ellipse_in_rect(cg, rect(2., 4., 16., 12.))
+        }
+        Action::Tool(Tool::Freehand) => {
+            line(&[
+                (2., 18.),
+                (3., 13.),
+                (14., 2.),
+                (18., 6.),
+                (7., 17.),
+                (2., 18.),
+            ]);
+            line(&[(11., 5.), (15., 9.)]);
+        }
+        Action::Tool(Tool::Text) => {
+            line(&[(3., 6.), (3., 3.), (17., 3.), (17., 6.)]);
+            line(&[(10., 3.), (10., 17.)]);
+            line(&[(7., 17.), (13., 17.)]);
+        }
+        Action::Tool(Tool::Mosaic) => {
+            for (x, y) in [(2., 2.), (13., 2.), (7.5, 7.5), (2., 13.), (13., 13.)] {
+                CGContext::fill_rect(cg, rect(x, y, 5., 5.));
+            }
+        }
+        Action::Tool(Tool::Blackout) => CGContext::fill_rect(cg, rect(2., 5., 16., 10.)),
+        Action::Undo | Action::Redo => {
+            if action == Action::Redo {
+                CGContext::translate_ctm(cg, 20., 0.);
+                CGContext::scale_ctm(cg, -1., 1.);
+            }
+            line(&[(7., 2.), (2., 7.), (7., 12.)]);
+            CGContext::move_to_point(cg, 2., 7.);
+            CGContext::add_line_to_point(cg, 11., 7.);
+            CGContext::add_curve_to_point(cg, 19., 7., 19., 17., 11., 17.);
+            CGContext::add_line_to_point(cg, 8., 17.);
+            CGContext::stroke_path(cg);
+        }
+        Action::Cancel | Action::CancelText => {
+            line(&[(4., 4.), (16., 16.)]);
+            line(&[(4., 16.), (16., 4.)]);
+        }
+        Action::Pin => {
+            line(&[
+                (10., 2.),
+                (18., 10.),
+                (15., 10.),
+                (11., 14.),
+                (11., 17.),
+                (3., 9.),
+                (6., 9.),
+                (10., 5.),
+                (10., 2.),
+            ]);
+            line(&[(7., 13.), (2., 18.)]);
+        }
+        Action::Save => {
+            line(&[(10., 2.), (10., 13.)]);
+            line(&[(5., 8.), (10., 13.), (15., 8.)]);
+            line(&[(2., 13.), (2., 17.), (18., 17.), (18., 13.)]);
+        }
+        Action::Copy => {
+            CGContext::stroke_rect(cg, rect(7., 7., 10., 11.));
+            line(&[(4., 13.), (3., 13.), (3., 2.), (13., 2.), (13., 4.)]);
+        }
+        Action::ConfirmText => line(&[(2., 10.), (8., 16.), (18., 4.)]),
+        _ => unreachable!("样式选项单独绘制"),
+    }
+    CGContext::restore_g_state(cg);
+}
 fn draw_swatch(cg: &CGContext, frame: NSRect, color: Color, selected: bool, down: bool) {
     let circle = |diameter| {
         NSRect::new(
@@ -342,6 +472,46 @@ fn fill_rounded(cg: &CGContext, frame: NSRect, radius: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tools_and_styles_keep_their_targets_and_selection_after_layout_changes() {
+        let mut editor = Editor::default();
+        for &(action, _) in TOOLS {
+            let Action::Tool(tool) = action else {
+                unreachable!()
+            };
+            editor.select_tool(tool);
+            for width in [320., 640., 1440.] {
+                let area = Rect::between(Point::new(0., 0.), Point::new(width, 240.));
+                let bar = Toolbar::new(
+                    area,
+                    Size {
+                        width,
+                        height: 240.,
+                    },
+                    &editor,
+                );
+                let buttons = bar.buttons();
+                assert!(
+                    buttons
+                        .iter()
+                        .any(|b| b.action == action && b.action.selected(&editor))
+                );
+                for group in bar.groups {
+                    let selected = group.iter().filter(|(a, _)| a.selected(&editor)).count();
+                    assert_eq!(selected, usize::from(*group != HISTORY && *group != FINISH));
+                }
+                for b in buttons {
+                    assert!(!b.title.is_empty());
+                    let r = b.rect;
+                    assert_eq!(
+                        bar.hit(Point::new((r.left + r.right) / 2., (r.top + r.bottom) / 2.)),
+                        Some(b.action)
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn places_below_then_above_then_inside_and_keeps_buttons_on_screen() {

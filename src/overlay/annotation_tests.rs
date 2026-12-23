@@ -677,7 +677,13 @@ fn toolbar_swatches_draw_at_their_click_targets() {
             CGContext::scale_ctm(Some(&cg), scale, scale);
             let previous = NSGraphicsContext::currentContext();
             NSGraphicsContext::setCurrentContext(Some(&context));
-            bar.draw(&cg, |r| view_rect(bounds, r), &frame.editor.borrow(), None);
+            bar.draw(
+                &cg,
+                |r| view_rect(bounds, r),
+                &frame.editor.borrow(),
+                None,
+                None,
+            );
             NSGraphicsContext::setCurrentContext(previous.as_deref());
             for button in bar.buttons() {
                 if let Action::Color(color) = button.action {

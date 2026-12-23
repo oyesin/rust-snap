@@ -18,6 +18,8 @@ stage=$(mktemp -d dist/.package.XXXXXXXX)
 trap 'rm -rf "$stage"' EXIT
 app="$stage/RustSnap.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+./scripts/build-icons.sh
+install -m 644 dist/RustSnap.icns "$app/Contents/Resources/RustSnap.icns"
 install -m 755 target/release/rustsnap-gui "$app/Contents/MacOS/RustSnap"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -27,6 +29,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleName</key><string>RustSnap</string>
+    <key>CFBundleIconFile</key><string>RustSnap.icns</string>
     <key>CFBundleExecutable</key><string>RustSnap</string>
     <key>CFBundleIdentifier</key><string>com.rustsnap.RustSnap</string>
     <key>CFBundleShortVersionString</key><string>$version</string>

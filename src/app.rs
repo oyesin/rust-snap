@@ -9,17 +9,17 @@ use crate::{
 };
 use dispatch2::DispatchQueue;
 use objc2::{
-    MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Retained, autoreleasepool},
     runtime::AnyObject,
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy,
+    NSAccessibility, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDidChangeScreenParametersNotification, NSApplicationWillTerminateNotification,
-    NSMenu, NSStatusBar, NSVariableStatusItemLength,
+    NSImage, NSMenu, NSStatusBar, NSVariableStatusItemLength,
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject, ns_string};
+use objc2_foundation::{NSData, NSNotification, NSNotificationCenter, NSObject, ns_string};
 use std::cell::RefCell;
 
 #[derive(Default)]
@@ -295,10 +295,13 @@ pub fn run() -> Result<(), String> {
         }
         let status =
             NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-        status
-            .button(mtm)
-            .ok_or("无法创建菜单栏按钮")?
-            .setTitle(ns_string!("RustSnap"));
+        let button = status.button(mtm).ok_or("无法创建菜单栏按钮")?;
+        let data = NSData::with_bytes(include_bytes!("../assets/StatusTemplate.svg"));
+        let icon = NSImage::initWithData(NSImage::alloc(), &data).ok_or("无法读取菜单栏图标")?;
+        icon.setTemplate(true);
+        button.setImage(Some(&icon));
+        button.setToolTip(Some(ns_string!("RustSnap")));
+        button.setAccessibilityLabel(Some(ns_string!("RustSnap")));
         let menu = NSMenu::new(mtm);
         // SAFETY: Actions 无自定义字段，继承 NSObject.init。弱引用的 target 在 run 期间由局部变量持有。
         let actions: Retained<Actions> = unsafe { msg_send![Actions::alloc(mtm), init] };
