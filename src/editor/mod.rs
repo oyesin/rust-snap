@@ -1,7 +1,7 @@
 pub mod annotation;
 
-use crate::geometry::{Point, Rect};
-use annotation::{Annotation, FontSize, StrokeStyle};
+use crate::geometry::{PixelRect, Point, Rect};
+use annotation::{Annotation, FontSize, MosaicSize, Redaction, StrokeStyle};
 
 const MIN_LENGTH: f64 = 8.;
 const SAMPLE_DISTANCE: f64 = 1.;
@@ -13,6 +13,18 @@ pub enum Tool {
     Ellipse,
     Freehand,
     Text,
+    Mosaic,
+    Blackout,
+}
+
+impl Tool {
+    pub fn redaction(self, size: MosaicSize) -> Option<Redaction> {
+        match self {
+            Self::Mosaic => Some(Redaction::Mosaic(size)),
+            Self::Blackout => Some(Redaction::Blackout),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -24,6 +36,7 @@ enum Mode {
         tool: Tool,
         start: Point,
         style: StrokeStyle,
+        redaction: Option<Redaction>,
         draft: Option<Annotation>,
     },
     EditingText(Point),
@@ -34,8 +47,10 @@ pub struct Editor {
     mode: Mode,
     pub style: StrokeStyle,
     pub font_size: FontSize,
+    pub mosaic_size: MosaicSize,
     annotations: Vec<Annotation>,
     undone: Vec<Annotation>,
+    revision: usize,
 }
 
 impl Editor {
@@ -56,7 +71,7 @@ impl Editor {
             self.mode,
             Mode::EditingText(_)
                 | Mode::Drawing {
-                    tool: Tool::Freehand,
+                    tool: Tool::Freehand | Tool::Mosaic | Tool::Blackout,
                     ..
                 }
         )
@@ -84,6 +99,7 @@ impl Editor {
             tool,
             start,
             style,
+            redaction: tool.redaction(self.mosaic_size),
             draft: (tool == Tool::Freehand).then(|| Annotation::Freehand {
                 points: vec![start],
                 style,
@@ -96,6 +112,7 @@ impl Editor {
             tool,
             start,
             style,
+            redaction,
             draft,
         } = &mut self.mode
         else {
@@ -111,6 +128,22 @@ impl Editor {
         }
         let (start, style) = (*start, *style);
         let bounds = Rect::between(start, end);
+        // 输入端点已限制在选区内。向外取整以覆盖拖动矩形触及的所有像素。
+        if let Some(effect) = *redaction {
+            *draft = bounds.has_area().then(|| {
+                let (x, y) = (bounds.left.floor() as usize, bounds.top.floor() as usize);
+                Annotation::Redaction {
+                    bounds: PixelRect {
+                        x,
+                        y,
+                        width: bounds.right.ceil() as usize - x,
+                        height: bounds.bottom.ceil() as usize - y,
+                    },
+                    effect,
+                }
+            });
+            return;
+        }
         *draft = match tool {
             Tool::Arrow if (end.x - start.x).hypot(end.y - start.y) >= MIN_LENGTH => {
                 Some(Annotation::Arrow { start, end, style })
@@ -121,17 +154,25 @@ impl Editor {
         };
     }
 
-    pub fn preview(&self) -> impl Iterator<Item = &Annotation> {
-        let draft = match &self.mode {
+    pub fn draft(&self) -> Option<&Annotation> {
+        match &self.mode {
             Mode::Drawing { draft, .. } => draft.as_ref(),
             _ => None,
-        };
-        self.annotations.iter().chain(draft)
+        }
+    }
+
+    pub fn preview(&self) -> impl Iterator<Item = &Annotation> {
+        self.annotations.iter().chain(self.draft())
+    }
+
+    pub fn revision(&self) -> usize {
+        self.revision
     }
 
     fn commit(&mut self, annotation: Annotation) {
         self.annotations.push(annotation);
         self.undone.clear();
+        self.revision += 1;
     }
 
     pub fn finish(&mut self) {
@@ -180,6 +221,7 @@ impl Editor {
             self.mode = Mode::Ready(tool);
         } else if let Some(annotation) = self.annotations.pop() {
             self.undone.push(annotation);
+            self.revision += 1;
         }
     }
 
@@ -188,6 +230,7 @@ impl Editor {
             && let Some(annotation) = self.undone.pop()
         {
             self.annotations.push(annotation);
+            self.revision += 1;
         }
     }
 }

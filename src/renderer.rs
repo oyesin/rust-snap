@@ -1,15 +1,41 @@
-//! 预览和导出使用相同的像素路径。只有绘制目标的原点和缩放不同。
+//! 预览和导出共享标注绘制与像素合成。
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGContext, CGImage, CGImageAlphaInfo,
-    CGInterpolationQuality, CGLineCap, CGLineJoin,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
+    CGBitmapContextGetData, CGBlendMode, CGContext, CGImage, CGImageAlphaInfo,
+    CGImageByteOrderInfo, CGInterpolationQuality, CGLineCap, CGLineJoin,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use crate::{
     capture::Frame,
-    editor::annotation::{Annotation, StrokeStyle},
-    geometry::{Point, Rect},
+    check_dimensions,
+    editor::annotation::{Annotation, Redaction, StrokeStyle},
+    geometry::{PixelRect, Point, Rect},
 };
+
+pub fn crop_image(image: &CGImage, pixels: PixelRect) -> Result<Frame, String> {
+    if pixels.width == 0
+        || pixels.height == 0
+        || pixels.width > CGImage::width(Some(image)).saturating_sub(pixels.x)
+        || pixels.height > CGImage::height(Some(image)).saturating_sub(pixels.y)
+    {
+        return Err("选区为空或超出原图范围".into());
+    }
+    // CGImage 的裁剪原点在左上角。
+    let rect = NSRect::new(
+        NSPoint::new(pixels.x as f64, pixels.y as f64),
+        NSSize::new(pixels.width as f64, pixels.height as f64),
+    );
+    let cropped = CGImage::with_image_in_rect(Some(image), rect).ok_or("裁剪选区失败")?;
+    check_dimensions(
+        (pixels.width, pixels.height),
+        (
+            CGImage::width(Some(&cropped)),
+            CGImage::height(Some(&cropped)),
+        ),
+    )?;
+    Ok(cropped)
+}
 
 pub fn composite(cropped: Frame, annotations: &[Annotation]) -> Result<Frame, String> {
     if annotations.is_empty() {
@@ -27,15 +53,96 @@ pub fn composite(cropped: Frame, annotations: &[Annotation]) -> Result<Frame, St
             8,
             0,
             Some(&space),
-            CGImageAlphaInfo::PremultipliedLast.0,
+            CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
         )
     }
     .ok_or("无法创建标注位图")?;
     let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(width as f64, height as f64));
     CGContext::set_interpolation_quality(Some(&cg), CGInterpolationQuality::None);
-    CGContext::draw_image(Some(&cg), bounds, Some(&cropped));
-    draw(&cg, bounds, (width, height), annotations.iter());
+    replace_image(&cg, bounds, &cropped);
+    // 遇到遮盖时，先绘制它之前的标注，再对当前位图取样或覆盖。
+    let mut start = 0;
+    for (index, annotation) in annotations.iter().enumerate() {
+        if let Annotation::Redaction {
+            bounds: area,
+            effect,
+        } = *annotation
+        {
+            draw(
+                &cg,
+                bounds,
+                (width, height),
+                annotations[start..index].iter(),
+            );
+            redact(&cg, (width, height), area, effect)?;
+            start = index + 1;
+        }
+    }
+    draw(&cg, bounds, (width, height), annotations[start..].iter());
     CGBitmapContextCreateImage(Some(&cg)).ok_or_else(|| "无法合成标注".into())
+}
+
+pub fn replace_image(cg: &CGContext, target: NSRect, image: &CGImage) {
+    let cg = Some(cg);
+    CGContext::save_g_state(cg);
+    // 替换包括 alpha 在内的像素，避免半透明马赛克与原图再次混合。
+    CGContext::set_blend_mode(cg, CGBlendMode::Copy);
+    CGContext::draw_image(cg, target, Some(image));
+    CGContext::restore_g_state(cg);
+}
+
+fn redact(
+    cg: &CGContext,
+    (width, height): (usize, usize),
+    area: PixelRect,
+    effect: Redaction,
+) -> Result<(), String> {
+    CGContext::flush(Some(cg));
+    let stride = CGBitmapContextGetBytesPerRow(Some(cg));
+    let data = CGBitmapContextGetData(Some(cg)).cast::<u8>();
+    if data.is_null() {
+        return Err("无法读取标注位图像素".into());
+    }
+    // SAFETY: composite 独占这张 RGBA 位图。所有 CG 绘制已提交，借用期间不调用 CGContext。
+    let rgba = unsafe { std::slice::from_raw_parts_mut(data, stride * height) };
+    let right = area.x.saturating_add(area.width).min(width);
+    let bottom = area.y.saturating_add(area.height).min(height);
+    if area.x >= right || area.y >= bottom {
+        return Ok(());
+    }
+    match effect {
+        Redaction::Blackout => {
+            for y in area.y..bottom {
+                let row = &mut rgba[y * stride + area.x * 4..y * stride + right * 4];
+                row.as_chunks_mut::<4>().0.fill([0, 0, 0, 255]);
+            }
+        }
+        Redaction::Mosaic(size) => {
+            let step = size.pixels();
+            for top in (area.y..bottom).step_by(step) {
+                let end_y = (top + step).min(bottom);
+                for left in (area.x..right).step_by(step) {
+                    let end_x = (left + step).min(right);
+                    let mut sum = [0u32; 4];
+                    for y in top..end_y {
+                        let row = &rgba[y * stride + left * 4..y * stride + end_x * 4];
+                        for pixel in row.as_chunks::<4>().0 {
+                            for (total, &channel) in sum.iter_mut().zip(pixel) {
+                                *total += u32::from(channel);
+                            }
+                        }
+                    }
+                    let count = ((end_x - left) * (end_y - top)) as u32;
+                    let average = sum.map(|channel| ((channel + count / 2) / count) as u8);
+                    for y in top..end_y {
+                        let row = &mut rgba[y * stride + left * 4..y * stride + end_x * 4];
+                        row.as_chunks_mut::<4>().0.fill(average);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn draw<'a>(
@@ -79,6 +186,7 @@ pub fn draw<'a>(
                 font_size,
                 color,
             } => crate::text::draw(cg, position, content, font_size, color),
+            Annotation::Redaction { .. } => unreachable!("遮盖必须在像素位图中合成"),
         }
     }
     CGContext::restore_g_state(Some(cg));

@@ -2,11 +2,12 @@
 use super::{tests::rgb, *};
 use crate::editor::{
     Tool,
-    annotation::{Annotation, Color, FontSize, LineWidth, StrokeStyle},
+    annotation::{Annotation, Color, FontSize, LineWidth, MosaicSize, Redaction, StrokeStyle},
 };
 use objc2::{AnyThread, rc::autoreleasepool};
 use objc2_app_kit::{NSBitmapImageRep, NSDeviceRGBColorSpace, NSPasteboardTypePNG};
 use objc2_foundation::NSData;
+use std::ptr::NonNull;
 
 const CROP: PixelRect = PixelRect {
     x: 40,
@@ -27,12 +28,7 @@ fn fixture() -> Frozen {
 
 fn preview(frame: &Frozen, bounds: NSRect) -> Retained<NSBitmapImageRep> {
     // 模拟 NSView 的 backing 变换，保留整个屏幕，包含选区偏移。
-    // SAFETY: 由 AppKit 分配并管理 640 × 480 的 RGBA 缓冲区。
-    let bitmap = unsafe {
-        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-            NSBitmapImageRep::alloc(), std::ptr::null_mut(), 640, 480, 8, 4, true, false, NSDeviceRGBColorSpace, 0, 0,
-        )
-    }.unwrap();
+    let bitmap = rgba_bitmap();
     let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap).unwrap();
     let cg = context.CGContext();
     CGContext::scale_ctm(
@@ -40,8 +36,17 @@ fn preview(frame: &Frozen, bounds: NSRect) -> Retained<NSBitmapImageRep> {
         640. / bounds.size.width,
         480. / bounds.size.height,
     );
-    frame.draw_content(&cg, bounds);
+    frame.draw_content(&cg, bounds).unwrap();
     bitmap
+}
+
+fn rgba_bitmap() -> Retained<NSBitmapImageRep> {
+    // SAFETY: 由 AppKit 分配并管理 640 × 480 的 RGBA 缓冲区。
+    unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(), std::ptr::null_mut(), 640, 480, 8, 4, true, false, NSDeviceRGBColorSpace, 0, 0,
+        )
+    }.unwrap()
 }
 
 fn click(frame: &Frozen, map: PixelMapping, index: usize) -> Action {
@@ -284,6 +289,8 @@ fn overlaid_toolbar_owns_press_drag_and_release_without_marking_or_moving() {
             Action::Tool(Tool::Ellipse),
             Action::Tool(Tool::Freehand),
             Action::Tool(Tool::Text),
+            Action::Tool(Tool::Mosaic),
+            Action::Tool(Tool::Blackout),
             Action::Color(Color::Red),
             Action::Color(Color::Yellow),
             Action::Color(Color::Green),
@@ -860,5 +867,363 @@ fn freehand_waits_for_mouse_up_and_restores_whole_curve_after_redo() {
         assert!(copy_bytes(&frame) == clean);
         edit(&frame, map, Action::Redo);
         assert!(copy_bytes(&frame) == curve);
+    });
+}
+
+const ODD_CROP: PixelRect = PixelRect {
+    x: 539,
+    y: 403,
+    width: 101,
+    height: 77,
+};
+const MOSAIC_AREA: PixelRect = PixelRect {
+    x: 3,
+    y: 5,
+    width: 98,
+    height: 72,
+};
+
+fn redaction_canvas(translucent: bool, sx: f64, sy: f64) -> (Frozen, NSRect, PixelMapping) {
+    let bitmap = rgba_bitmap();
+    let fake_pin = [
+        "111 111 101",
+        "101 010 111",
+        "111 010 111",
+        "100 010 111",
+        "100 111 101",
+    ];
+    for y in 0..480 {
+        for x in 0..640 {
+            let (u, v) = (x - ODD_CROP.x as isize, y - ODD_CROP.y as isize);
+            let mut pixel: [usize; 4] = if (3..36).contains(&u)
+                && (6..21).contains(&v)
+                && fake_pin[((v - 6) / 3) as usize].as_bytes()[((u - 3) / 3) as usize] == b'1'
+            {
+                if translucent {
+                    [0, 0, 0, 127]
+                } else {
+                    [0, 0, 0, 255]
+                }
+            } else if (u.div_euclid(3) + v.div_euclid(3)) % 2 == 0 {
+                [240, 230, 220, 255]
+            } else if u < 51 {
+                [56, 112, 168, 255]
+            } else if v < 37 {
+                [180, 28, 60, 255]
+            } else {
+                [40, 150, 60, 255]
+            };
+            // SAFETY: 坐标和四个颜色样本均与 RGBA 位图匹配。
+            unsafe { bitmap.setPixel_atX_y(NonNull::from(&mut pixel).cast(), x, y) };
+        }
+    }
+    let frame = Frozen::new(bitmap.CGImage().unwrap().into());
+    frame.selection.set(Selection::Selected(ODD_CROP));
+    let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(640. / sx, 480. / sy));
+    let map = mapping(bounds, &frame.image);
+    (frame, bounds, map)
+}
+
+fn redaction_pointer(frame: &Frozen, map: PixelMapping, event: Pointer, x: f64, y: f64) {
+    let point = Point::new(
+        (ODD_CROP.x as f64 + x) * map.overlay.width / map.image.0 as f64,
+        (ODD_CROP.y as f64 + y) * map.overlay.height / map.image.1 as f64,
+    );
+    assert_eq!(frame.pointer(event, point, map), None);
+}
+
+fn rgba(bitmap: &NSBitmapImageRep, x: isize, y: isize) -> [usize; 4] {
+    assert!((0..bitmap.pixelsWide()).contains(&x));
+    assert!((0..bitmap.pixelsHigh()).contains(&y));
+    assert!((3..=4).contains(&bitmap.samplesPerPixel()));
+    let mut pixel = [255; 4];
+    // SAFETY: 缓冲区可容纳四个样本，坐标在位图内。
+    unsafe { bitmap.getPixel_atX_y(NonNull::from(&mut pixel).cast(), x, y) };
+    pixel
+}
+
+fn reference_mosaic(
+    pixel: impl Fn(usize, usize) -> [usize; 4],
+    area: PixelRect,
+    step: usize,
+    x: usize,
+    y: usize,
+) -> [usize; 4] {
+    let right = area.x + area.width;
+    let bottom = area.y + area.height;
+    if !(area.x..right).contains(&x) || !(area.y..bottom).contains(&y) {
+        return pixel(x, y);
+    }
+    let left = x - (x - area.x) % step;
+    let top = y - (y - area.y) % step;
+    let mut sum = [0; 4];
+    let mut count = 0;
+    for py in top..(top + step).min(bottom) {
+        for px in left..(left + step).min(right) {
+            count += 1;
+            for (total, channel) in sum.iter_mut().zip(pixel(px, py)) {
+                *total += channel;
+            }
+        }
+    }
+    sum.map(|total| (total + count / 2) / count)
+}
+
+#[test]
+fn redaction_mosaic_strengths_match_block_averages_preview_and_export() {
+    autoreleasepool(|_| {
+        let dir = tempfile::tempdir().unwrap();
+        let (frame, bounds, map) = redaction_canvas(false, 1.25, 1.5);
+        let clean = copy_bytes(&frame);
+        let original = decode(&clean);
+        let mut source_pixels = Vec::new();
+        for y in 0..77 {
+            for x in 0..101 {
+                source_pixels.push(rgba(&original, x, y));
+            }
+        }
+        let before = preview(&frame, bounds);
+        edit(&frame, map, Action::Tool(Tool::Mosaic));
+        let mut outputs = Vec::new();
+        for (size, step) in [
+            (MosaicSize::Small, 8),
+            (MosaicSize::Medium, 16),
+            (MosaicSize::Large, 32),
+        ] {
+            edit(&frame, map, Action::MosaicSize(size));
+            // 从右下向左上拖，包含不满整块的右边和底边。
+            redaction_pointer(&frame, map, Pointer::Down, 100.75, 76.75);
+            redaction_pointer(&frame, map, Pointer::Drag, 23.25, 25.25);
+            assert_ne!(
+                rgba(&preview(&frame, bounds), 569, 433),
+                rgba(&before, 569, 433)
+            );
+            redaction_pointer(&frame, map, Pointer::Drag, 33.25, 35.25);
+            assert_eq!(
+                rgba(&preview(&frame, bounds), 569, 433),
+                rgba(&before, 569, 433)
+            );
+            redaction_pointer(&frame, map, Pointer::Drag, 3.25, 5.25);
+            let dragging = preview(&frame, bounds);
+            assert!(frame.editor.borrow().annotations().is_empty());
+            for action in [Action::Copy, Action::Save] {
+                assert_eq!(
+                    frame.perform(action, |_| panic!(), |_| panic!()),
+                    Ok(Outcome::KeepOpen)
+                );
+            }
+            redaction_pointer(&frame, map, Pointer::Up, 3.25, 5.25);
+            assert_eq!(
+                frame.editor.borrow().annotations(),
+                &[Annotation::Redaction {
+                    bounds: MOSAIC_AREA,
+                    effect: Redaction::Mosaic(size),
+                }]
+            );
+            let finished = preview(&frame, bounds);
+            let pasted = copy_bytes(&frame);
+            let copied = decode(&pasted);
+            let path = dir.path().join(format!("{step}.png"));
+            frame
+                .export(|shot| {
+                    export::save_selected(Some(&path), shot)?;
+                    Ok(Outcome::Done)
+                })
+                .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), pasted);
+            assert_eq!((copied.pixelsWide(), copied.pixelsHigh()), (101, 77));
+
+            for y in 0..ODD_CROP.height {
+                for x in 0..ODD_CROP.width {
+                    let expected = reference_mosaic(
+                        |x, y| source_pixels[y * 101 + x],
+                        MOSAIC_AREA,
+                        step,
+                        x,
+                        y,
+                    );
+                    assert_eq!(
+                        rgba(&copied, x as isize, y as isize),
+                        expected,
+                        "PNG ({x}, {y})"
+                    );
+                    for view in [&dragging, &finished] {
+                        assert_eq!(
+                            rgba(view, (ODD_CROP.x + x) as isize, (ODD_CROP.y + y) as isize),
+                            expected,
+                            "preview ({x}, {y})"
+                        );
+                    }
+                }
+            }
+            assert_eq!(rgba(&dragging, 538, 430), rgba(&before, 538, 430));
+            assert_eq!(rgba(&dragging, 570, 402), rgba(&before, 570, 402));
+
+            let other = if size == MosaicSize::Large {
+                MosaicSize::Small
+            } else {
+                MosaicSize::Large
+            };
+            edit(&frame, map, Action::MosaicSize(other));
+            assert_eq!(copy_bytes(&frame), pasted);
+            edit(&frame, map, Action::Undo);
+            assert_eq!(copy_bytes(&frame), clean);
+            edit(&frame, map, Action::Redo);
+            assert_eq!(copy_bytes(&frame), pasted);
+            edit(&frame, map, Action::Undo);
+            outputs.push(pasted);
+        }
+        assert_ne!(outputs[0], outputs[1]);
+        assert_ne!(outputs[1], outputs[2]);
+        assert_ne!(outputs[0], outputs[2]);
+    });
+}
+
+#[test]
+fn redaction_blackout_is_opaque_and_exact_inside_multiple_regions() {
+    autoreleasepool(|_| {
+        let (frame, bounds, map) = redaction_canvas(true, 2., 2.);
+        let clean = copy_bytes(&frame);
+        let original = decode(&clean);
+        assert_eq!(rgba(&original, 4, 7), [0, 0, 0, 127]);
+        edit(&frame, map, Action::Tool(Tool::Blackout));
+        redaction_pointer(&frame, map, Pointer::Down, -1., 7.);
+        redaction_pointer(&frame, map, Pointer::Up, 8., 18.);
+        assert!(frame.editor.borrow().annotations().is_empty());
+        redaction_pointer(&frame, map, Pointer::Down, 2.5, 5.5);
+        redaction_pointer(&frame, map, Pointer::Drag, 29.25, 21.25);
+        let first_preview = preview(&frame, bounds);
+        assert_eq!(rgba(&first_preview, 543, 410), [0, 0, 0, 255]);
+        redaction_pointer(&frame, map, Pointer::Up, 29.25, 21.25);
+        let first = copy_bytes(&frame);
+        redaction_pointer(&frame, map, Pointer::Down, 88., 65.);
+        redaction_pointer(&frame, map, Pointer::Drag, 110., 85.);
+        let dragging = preview(&frame, bounds);
+        redaction_pointer(&frame, map, Pointer::Up, 110., 85.);
+        let finished = preview(&frame, bounds);
+        let both = copy_bytes(&frame);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blackout.png");
+        frame
+            .export(|shot| {
+                export::save_selected(Some(&path), shot)?;
+                Ok(Outcome::Done)
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), both);
+        let copied = decode(&both);
+        assert_eq!((copied.pixelsWide(), copied.pixelsHigh()), (101, 77));
+        for y in 0..77 {
+            for x in 0..101 {
+                let covered =
+                    ((2..30).contains(&x) && (5..22).contains(&y)) || (x >= 88 && y >= 65);
+                let expected = if covered {
+                    [0, 0, 0, 255]
+                } else {
+                    rgba(&original, x, y)
+                };
+                assert_eq!(rgba(&copied, x, y), expected, "PNG ({x}, {y})");
+                assert_eq!(
+                    rgba(&dragging, 539 + x, 403 + y),
+                    expected,
+                    "draft ({x}, {y})"
+                );
+                assert_eq!(
+                    rgba(&finished, 539 + x, 403 + y),
+                    expected,
+                    "preview ({x}, {y})"
+                );
+            }
+        }
+        edit(&frame, map, Action::Undo);
+        assert_eq!(copy_bytes(&frame), first);
+        edit(&frame, map, Action::Undo);
+        assert_eq!(copy_bytes(&frame), clean);
+        edit(&frame, map, Action::Redo);
+        edit(&frame, map, Action::Redo);
+        assert_eq!(copy_bytes(&frame), both);
+    });
+}
+
+#[test]
+fn redaction_respects_arrow_order_and_shares_history_with_text() {
+    autoreleasepool(|_| {
+        let (frame, bounds, map) = redaction_canvas(false, 1., 1.);
+        let clean = copy_bytes(&frame);
+        let arrow = || {
+            edit(&frame, map, Action::Tool(Tool::Arrow));
+            redaction_pointer(&frame, map, Pointer::Down, 8., 36.);
+            redaction_pointer(&frame, map, Pointer::Up, 90., 36.);
+        };
+        let mosaic = || {
+            edit(&frame, map, Action::Tool(Tool::Mosaic));
+            redaction_pointer(&frame, map, Pointer::Down, 3., 5.);
+            redaction_pointer(&frame, map, Pointer::Up, 101., 77.);
+        };
+        arrow();
+        let arrow_only = copy_bytes(&frame);
+        let arrow_png = decode(&arrow_only);
+        assert_eq!(rgba(&arrow_png, 30, 36), [255, 0, 0, 255]);
+        mosaic();
+        let arrow_then_mosaic = copy_bytes(&frame);
+        let mosaic_png = decode(&arrow_then_mosaic);
+        let averaged = reference_mosaic(
+            |x, y| rgba(&arrow_png, x as isize, y as isize),
+            MOSAIC_AREA,
+            16,
+            30,
+            36,
+        );
+        assert_eq!(rgba(&mosaic_png, 30, 36), averaged);
+        assert_ne!(averaged, [255, 0, 0, 255]);
+        edit(&frame, map, Action::Undo);
+        assert_eq!(copy_bytes(&frame), arrow_only);
+        edit(&frame, map, Action::Redo);
+        assert_eq!(copy_bytes(&frame), arrow_then_mosaic);
+        for _ in 0..2 {
+            edit(&frame, map, Action::Undo);
+        }
+        assert_eq!(copy_bytes(&frame), clean);
+
+        mosaic();
+        let mosaic_only = copy_bytes(&frame);
+        arrow();
+        let mosaic_then_arrow = copy_bytes(&frame);
+        assert_eq!(rgba(&decode(&mosaic_then_arrow), 30, 36), [255, 0, 0, 255]);
+
+        edit(&frame, map, Action::Tool(Tool::Blackout));
+        redaction_pointer(&frame, map, Pointer::Down, 3., 5.);
+        redaction_pointer(&frame, map, Pointer::Up, 101., 28.);
+        let with_blackout = copy_bytes(&frame);
+        edit(&frame, map, Action::Tool(Tool::Text));
+        edit(&frame, map, Action::FontSize(FontSize::Small));
+        edit(&frame, map, Action::Color(Color::White));
+        redaction_pointer(&frame, map, Pointer::Down, 6., 6.);
+        frame.editor.borrow_mut().end_text(Some("PIN".into()));
+        let with_text = copy_bytes(&frame);
+        let copied = decode(&with_text);
+        let finished = preview(&frame, bounds);
+        assert!((6..60).any(|x| (6..28).any(|y| rgb(&copied, x, y) == [255; 3])));
+        for y in 0..77 {
+            for x in 0..101 {
+                assert_eq!(rgba(&finished, 539 + x, 403 + y), rgba(&copied, x, y));
+            }
+        }
+
+        let history = [
+            clean,
+            mosaic_only,
+            mosaic_then_arrow,
+            with_blackout,
+            with_text,
+        ];
+        for expected in history[..4].iter().rev() {
+            edit(&frame, map, Action::Undo);
+            assert_eq!(&copy_bytes(&frame), expected);
+        }
+        for expected in &history[1..] {
+            edit(&frame, map, Action::Redo);
+            assert_eq!(&copy_bytes(&frame), expected);
+        }
     });
 }

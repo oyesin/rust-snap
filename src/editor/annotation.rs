@@ -1,4 +1,4 @@
-use crate::geometry::{Point, Rect};
+use crate::geometry::{PixelRect, Point, Rect};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Color {
@@ -74,6 +74,34 @@ pub enum Annotation {
         font_size: FontSize,
         color: Color,
     },
+    Redaction {
+        bounds: PixelRect,
+        effect: Redaction,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Redaction {
+    Mosaic(MosaicSize),
+    Blackout,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MosaicSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl MosaicSize {
+    pub fn pixels(self) -> usize {
+        match self {
+            Self::Small => 8,
+            Self::Medium => 16,
+            Self::Large => 32,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

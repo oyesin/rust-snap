@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use crate::{
     capture::Frame,
     clipboard,
-    editor::Editor,
+    editor::{Editor, annotation::Annotation},
     export,
     geometry::{PixelMapping, PixelRect, Point, Rect, Size},
     renderer,
@@ -28,9 +28,16 @@ struct Frozen {
     image: Frame,
     selection: Cell<Selection>,
     editor: RefCell<Editor>,
+    preview_base: RefCell<Option<PreviewBase>>,
     input: RefCell<Option<input::Input>>,
     pressed: Cell<Option<Action>>,
     export_error: RefCell<Option<String>>,
+}
+
+struct PreviewBase {
+    selection: PixelRect,
+    revision: usize,
+    image: Frame,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +72,7 @@ impl Frozen {
             image,
             selection: Cell::default(),
             editor: RefCell::default(),
+            preview_base: RefCell::default(),
             input: RefCell::default(),
             pressed: Cell::default(),
             export_error: RefCell::default(),
@@ -121,18 +129,100 @@ impl Frozen {
         None
     }
 
-    fn draw_content(&self, cg: &CGContext, bounds: NSRect) {
+    fn draw_content(&self, cg: &CGContext, bounds: NSRect) -> Result<(), String> {
         CGContext::set_interpolation_quality(Some(cg), CGInterpolationQuality::None);
         CGContext::draw_image(Some(cg), bounds, Some(&self.image));
         if let Selection::Selected(pixels) = self.selection.get() {
-            let target = view_rect(bounds, mapping(bounds, &self.image).logical_rect(pixels));
-            renderer::draw(
-                cg,
-                target,
-                (pixels.width, pixels.height),
-                self.editor.borrow().preview(),
-            );
+            let map = mapping(bounds, &self.image);
+            let target = view_rect(bounds, map.logical_rect(pixels));
+            let editor = self.editor.borrow();
+            if editor
+                .preview()
+                .any(|a| matches!(a, Annotation::Redaction { .. }))
+            {
+                if let Err(error) = self.draw_redacted(cg, bounds, map, pixels, &editor) {
+                    // 合成失败时把选区遮住，错误在尺寸标签旁显示。
+                    CGContext::set_rgb_fill_color(Some(cg), 0., 0., 0., 1.);
+                    CGContext::fill_rect(Some(cg), target);
+                    return Err(error);
+                }
+            } else {
+                self.preview_base.take();
+                renderer::draw(cg, target, (pixels.width, pixels.height), editor.preview());
+            }
         }
+        Ok(())
+    }
+
+    fn draw_redacted(
+        &self,
+        cg: &CGContext,
+        bounds: NSRect,
+        map: PixelMapping,
+        pixels: PixelRect,
+        editor: &Editor,
+    ) -> Result<(), String> {
+        let target = |area| view_rect(bounds, map.logical_rect(area));
+        let mut cache = self.preview_base.borrow_mut();
+        let revision = editor.revision();
+        if !cache
+            .as_ref()
+            .is_some_and(|base| base.selection == pixels && base.revision == revision)
+        {
+            let cropped = renderer::crop_image(&self.image, pixels)?;
+            let image = renderer::composite(cropped, editor.annotations())?;
+            *cache = Some(PreviewBase {
+                selection: pixels,
+                revision,
+                image,
+            });
+        }
+        let base = &cache.as_ref().unwrap().image;
+        match editor.draft() {
+            Some(&Annotation::Redaction {
+                bounds: area,
+                effect,
+            }) => {
+                // 每次拖动只在草稿矩形内取样，已提交的像素保持缓存。
+                let crop = renderer::crop_image(base, area)?;
+                let patch = renderer::composite(
+                    crop,
+                    &[Annotation::Redaction {
+                        bounds: PixelRect { x: 0, y: 0, ..area },
+                        effect,
+                    }],
+                )?;
+                renderer::replace_image(cg, target(pixels), base);
+                renderer::replace_image(
+                    cg,
+                    target(PixelRect {
+                        x: pixels.x + area.x,
+                        y: pixels.y + area.y,
+                        ..area
+                    }),
+                    &patch,
+                );
+            }
+            Some(draft) => {
+                let preview = renderer::composite(base.clone(), std::slice::from_ref(draft))?;
+                renderer::replace_image(cg, target(pixels), &preview);
+            }
+            None => renderer::replace_image(cg, target(pixels), base),
+        }
+        Ok(())
+    }
+
+    fn redaction_draft(&self) -> Option<PixelRect> {
+        let pixels = self.selection.get().pixels()?;
+        let editor = self.editor.borrow();
+        let Some(&Annotation::Redaction { bounds, .. }) = editor.draft() else {
+            return None;
+        };
+        Some(PixelRect {
+            x: pixels.x + bounds.x,
+            y: pixels.y + bounds.y,
+            ..bounds
+        })
     }
 
     fn perform(
@@ -153,6 +243,7 @@ impl Frozen {
             Action::Tool(tool) => self.editor.borrow_mut().select_tool(tool),
             Action::Color(color) => self.editor.borrow_mut().style.color = color,
             Action::FontSize(size) => self.editor.borrow_mut().font_size = size,
+            Action::MosaicSize(size) => self.editor.borrow_mut().mosaic_size = size,
             Action::ConfirmText | Action::CancelText => {
                 self.end_text(action == Action::ConfirmText)
             }
@@ -176,7 +267,7 @@ impl Frozen {
         let Some(pixels) = self.selection.get().pixels() else {
             return Ok(Outcome::KeepOpen);
         };
-        // 画笔必须等到松手，文字必须先退出编辑。原有图形仍可在拖动时导出。
+        // 画笔和遮盖必须等到松手，文字必须先退出编辑。
         if !self.editor.borrow().can_export() {
             return Ok(Outcome::KeepOpen);
         }
@@ -242,7 +333,7 @@ define_class!(
             let cg = context.CGContext();
             let bounds = self.bounds();
             let frozen = self.ivars();
-            frozen.draw_content(&cg, bounds);
+            let preview_error = frozen.draw_content(&cg, bounds).err();
             let map = mapping(bounds, &frozen.image);
             let pixels = frozen.selection.get().pixels();
             let preview = pixels.map(|r| map.logical_rect(r));
@@ -252,7 +343,7 @@ define_class!(
                 let editor = frozen.editor.borrow();
                 draw_selection(&cg, bounds, rect, editor.locked());
                 let error = frozen.export_error.borrow().clone();
-                draw_label(&cg, bounds, rect, pixels, error.as_deref(), bar);
+                draw_label(&cg, bounds, rect, pixels, error.as_deref().or(preview_error.as_deref()), bar);
                 frozen.draw_input_frame(&cg);
                 if let Some(bar) = bar {
                     bar.draw(&cg, |r| view_rect(bounds, r), &editor, frozen.pressed.get());
@@ -267,12 +358,10 @@ impl FrozenView {
         let bounds = self.bounds();
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
         let frozen = self.ivars();
-        frozen.export_error.take();
-        if let Some(action) = frozen.pointer(
-            kind,
-            logical_point(bounds, point),
-            mapping(bounds, &frozen.image),
-        ) {
+        let had_error = frozen.export_error.take().is_some();
+        let map = mapping(bounds, &frozen.image);
+        let previous = frozen.redaction_draft();
+        if let Some(action) = frozen.pointer(kind, logical_point(bounds, point), map) {
             // 保存框可能重入 AppKit，关闭会话也会卸载视图，处理完成前保留接收者。
             self.retain().handle(action);
         } else {
@@ -283,7 +372,16 @@ impl FrozenView {
             {
                 self.open_input(position);
             }
-            self.setNeedsDisplay(true);
+            let current = frozen.redaction_draft();
+            if kind == Pointer::Drag && !had_error && (previous.is_some() || current.is_some()) {
+                if previous != current {
+                    for area in previous.into_iter().chain(current) {
+                        self.setNeedsDisplayInRect(view_rect(bounds, map.logical_rect(area)));
+                    }
+                }
+            } else {
+                self.setNeedsDisplay(true);
+            }
         }
     }
 

@@ -8,7 +8,7 @@ use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 use crate::{
     editor::{
         Editor, Tool,
-        annotation::{Color, FontSize, LineWidth},
+        annotation::{Color, FontSize, LineWidth, MosaicSize},
     },
     geometry::{Point, Rect, Size},
 };
@@ -19,6 +19,7 @@ pub enum Action {
     Color(Color),
     Width(LineWidth),
     FontSize(FontSize),
+    MosaicSize(MosaicSize),
     ConfirmText,
     CancelText,
     Undo,
@@ -32,7 +33,8 @@ impl Action {
     fn width(self) -> f64 {
         match self {
             Self::Color(_) => 28.,
-            Self::Width(_) | Self::FontSize(_) => 32.,
+            Self::Width(_) | Self::FontSize(_) | Self::MosaicSize(_) => 32.,
+            Self::Tool(Tool::Mosaic) => 56.,
             Self::Tool(_) => 36.,
             _ => 48.,
         }
@@ -44,6 +46,7 @@ impl Action {
             Self::Color(color) => editor.style.color == color,
             Self::Width(width) => editor.style.width == width,
             Self::FontSize(size) => editor.font_size == size,
+            Self::MosaicSize(size) => editor.mosaic_size == size,
             _ => false,
         }
     }
@@ -56,6 +59,8 @@ const TOOLS: Group = &[
     (Action::Tool(Tool::Ellipse), "椭圆"),
     (Action::Tool(Tool::Freehand), "画笔"),
     (Action::Tool(Tool::Text), "文字"),
+    (Action::Tool(Tool::Mosaic), "马赛克"),
+    (Action::Tool(Tool::Blackout), "遮盖"),
 ];
 const COLORS: Group = &[
     (Action::Color(Color::Red), ""),
@@ -75,6 +80,11 @@ const SIZES: Group = &[
     (Action::FontSize(FontSize::Medium), "中"),
     (Action::FontSize(FontSize::Large), "大"),
 ];
+const MOSAIC_SIZES: Group = &[
+    (Action::MosaicSize(MosaicSize::Small), "小"),
+    (Action::MosaicSize(MosaicSize::Medium), "中"),
+    (Action::MosaicSize(MosaicSize::Large), "大"),
+];
 const HISTORY: Group = &[(Action::Undo, "撤销"), (Action::Redo, "重做")];
 const FINISH: Group = &[
     (Action::Cancel, "取消"),
@@ -88,6 +98,8 @@ const EDITING: &[Group] = &[
 ];
 const DRAWING: &[Group] = &[TOOLS, COLORS, WIDTHS, HISTORY, FINISH];
 const TEXT: &[Group] = &[TOOLS, COLORS, SIZES, HISTORY, FINISH];
+const MOSAIC: &[Group] = &[TOOLS, MOSAIC_SIZES, HISTORY, FINISH];
+const BLACKOUT: &[Group] = &[TOOLS, HISTORY, FINISH];
 const GAP: f64 = 10.;
 
 fn row_width(groups: &[Group]) -> f64 {
@@ -97,6 +109,24 @@ fn row_width(groups: &[Group]) -> f64 {
         .flatten()
         .map(|(action, _)| action.width())
         .sum()
+}
+
+fn rows(mut groups: &'static [Group], limit: f64) -> impl Iterator<Item = &'static [Group]> {
+    std::iter::from_fn(move || {
+        let (first, rest) = groups.split_first()?;
+        let mut width = row_width(std::slice::from_ref(first));
+        let mut count = 1;
+        for group in rest {
+            width += row_width(std::slice::from_ref(group));
+            if width > limit {
+                break;
+            }
+            count += 1;
+        }
+        let (row, remaining) = groups.split_at(count);
+        groups = remaining;
+        Some(row)
+    })
 }
 
 pub struct Button {
@@ -110,26 +140,34 @@ pub struct Button {
 pub struct Toolbar {
     pub rect: Rect,
     groups: &'static [Group],
-    groups_per_row: usize,
+    row_limit: f64,
 }
 
 impl Toolbar {
     pub fn new(selection: Rect, screen: Size, editor: &Editor) -> Self {
-        let editing = editor.text_position().is_some();
-        let groups = if editing {
+        let groups = if editor.text_position().is_some() {
             EDITING
-        } else if editor.tool() == Some(Tool::Text) {
-            TEXT
         } else {
-            DRAWING
+            match editor.tool() {
+                Some(Tool::Text) => TEXT,
+                Some(Tool::Mosaic) => MOSAIC,
+                Some(Tool::Blackout) => BLACKOUT,
+                _ => DRAWING,
+            }
         };
-        // 窄屏在样式组后换行，保留每组内的按钮顺序和足够的点击区域。
-        let (groups_per_row, width, height) = if !editing && screen.width < row_width(groups) * 0.9
-        {
-            (3, row_width(&groups[..3]), 64.)
+        // 组间换行。适度收紧按钮间距，给选区留出更多垂直空间。
+        let full_width = row_width(groups);
+        let row_limit = if screen.width >= full_width * 0.82 {
+            full_width
         } else {
-            (groups.len(), row_width(groups), 40.)
+            screen.width * 1.4
         };
+        let (count, width) = rows(groups, row_limit)
+            .map(row_width)
+            .fold((0, 0.0_f64), |(count, max), width| {
+                (count + 1, max.max(width))
+            });
+        let height = if count == 1 { 40. } else { 32. * count as f64 };
         let width = screen.width.min(width);
         let height = screen.height.min(height);
         let left = (selection.right - width).clamp(0., screen.width - width);
@@ -148,17 +186,16 @@ impl Toolbar {
                 bottom: top + height,
             },
             groups,
-            groups_per_row,
+            row_limit,
         }
     }
 
     // 统一使用左上原点的逻辑坐标，绘制和命中测试共享分组、换行及缩放。
     pub fn buttons(self) -> Vec<Button> {
-        let mut buttons = Vec::with_capacity(19);
+        let mut buttons = Vec::new();
         let r = self.rect;
-        let rows = self.groups.chunks(self.groups_per_row);
-        let height = (r.bottom - r.top) / rows.len() as f64;
-        for (row, groups) in rows.enumerate() {
+        let height = (r.bottom - r.top) / rows(self.groups, self.row_limit).count() as f64;
+        for (row, groups) in rows(self.groups, self.row_limit).enumerate() {
             let top = r.top + row as f64 * height;
             let width = row_width(groups);
             let mut offset = 0.;
@@ -349,7 +386,7 @@ mod tests {
             ] {
                 let bar = Toolbar::new(selection, screen, &Editor::default());
                 let buttons = bar.buttons();
-                assert_eq!(buttons.len(), 19);
+                assert_eq!(buttons.len(), 21);
                 for button in buttons {
                     let r = button.rect;
                     assert!(area.contains(Point::new(r.left, r.top)));

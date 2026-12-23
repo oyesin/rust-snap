@@ -12,12 +12,11 @@ use objc2_app_kit::{
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
-    NSArray, NSDate, NSDateFormatter, NSDictionary, NSLocale, NSPoint, NSRect, NSSize, NSString,
-    ns_string,
+    NSArray, NSDate, NSDateFormatter, NSDictionary, NSLocale, NSString, ns_string,
 };
 use objc2_uniform_type_identifiers::UTTypePNG;
 
-use crate::{check_dimensions, editor::annotation::Annotation, geometry::PixelRect, renderer};
+use crate::{editor::annotation::Annotation, geometry::PixelRect, renderer};
 
 pub struct Screenshot {
     pub png: Vec<u8>,
@@ -34,26 +33,7 @@ pub fn crop(
     pixels: PixelRect,
     annotations: &[Annotation],
 ) -> Result<Screenshot, String> {
-    if pixels.width == 0
-        || pixels.height == 0
-        || pixels.width > CGImage::width(Some(image)).saturating_sub(pixels.x)
-        || pixels.height > CGImage::height(Some(image)).saturating_sub(pixels.y)
-    {
-        return Err("选区为空或超出原图范围".into());
-    }
-    // CGImage 的裁剪原点已在左上角，不再做 AppKit 的 Y 轴转换。
-    let rect = NSRect::new(
-        NSPoint::new(pixels.x as f64, pixels.y as f64),
-        NSSize::new(pixels.width as f64, pixels.height as f64),
-    );
-    let cropped = CGImage::with_image_in_rect(Some(image), rect).ok_or("裁剪选区失败")?;
-    check_dimensions(
-        (pixels.width, pixels.height),
-        (
-            CGImage::width(Some(&cropped)),
-            CGImage::height(Some(&cropped)),
-        ),
-    )?;
+    let cropped = renderer::crop_image(image, pixels)?;
     let rendered = renderer::composite(cropped, annotations)?;
     encode(&rendered)
 }
