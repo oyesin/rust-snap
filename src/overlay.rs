@@ -4,9 +4,10 @@ use std::cell::{Cell, RefCell};
 use crate::{
     capture::Frame,
     clipboard,
+    display::{Display, logical_point, mapping, view_rect},
     editor::{Editor, annotation::Annotation},
     export,
-    geometry::{PixelMapping, PixelRect, Point, Rect, Size},
+    geometry::{PixelMapping, PixelRect, Point, Rect},
     renderer,
     selection::{Handle, Selection},
     toolbar::{Action, Toolbar},
@@ -17,11 +18,11 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags as Modifiers, NSEventType, NSFont,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSPanel, NSScreen,
-    NSScreenSaverWindowLevel, NSStringDrawing, NSView, NSWindowAnimationBehavior,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSPanel, NSSavePanel,
+    NSScreen, NSScreenSaverWindowLevel, NSStringDrawing, NSView, NSWindowAnimationBehavior,
     NSWindowCollectionBehavior as Behavior, NSWindowStyleMask,
 };
-use objc2_core_graphics::{CGContext, CGImage, CGInterpolationQuality};
+use objc2_core_graphics::{CGContext, CGInterpolationQuality};
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 
 struct Frozen {
@@ -32,6 +33,7 @@ struct Frozen {
     input: RefCell<Option<input::Input>>,
     pressed: Cell<Option<Action>>,
     export_error: RefCell<Option<String>>,
+    save_panel: RefCell<Option<Retained<NSSavePanel>>>,
 }
 
 struct PreviewBase {
@@ -76,6 +78,7 @@ impl Frozen {
             input: RefCell::default(),
             pressed: Cell::default(),
             export_error: RefCell::default(),
+            save_panel: RefCell::default(),
         }
     }
 
@@ -294,34 +297,6 @@ impl Frozen {
     }
 }
 
-fn mapping(bounds: NSRect, image: &CGImage) -> PixelMapping {
-    PixelMapping {
-        overlay: Size {
-            width: bounds.size.width,
-            height: bounds.size.height,
-        },
-        image: (CGImage::width(Some(image)), CGImage::height(Some(image))),
-    }
-}
-
-// 保持阶段 02 的 NSView 左下原点，只在 AppKit 边界转换坐标。
-fn logical_point(bounds: NSRect, point: NSPoint) -> Point {
-    Point::new(
-        point.x - bounds.origin.x,
-        bounds.origin.y + bounds.size.height - point.y,
-    )
-}
-
-fn view_rect(bounds: NSRect, r: Rect) -> NSRect {
-    NSRect::new(
-        NSPoint::new(
-            bounds.origin.x + r.left,
-            bounds.origin.y + bounds.size.height - r.bottom,
-        ),
-        NSSize::new(r.right - r.left, r.bottom - r.top),
-    )
-}
-
 define_class!(
     #[unsafe(super(NSView))]
     #[name = "RustSnapFrozenView"]
@@ -403,27 +378,64 @@ impl FrozenView {
         let window = self.window().ok_or("截图窗口已关闭")?;
         // 屏保层级的非激活面板会挡住保存框。只隐藏窗口，会话继续持有原图和选区。
         window.orderOut(None);
-        match export::save_from_panel(self.mtm(), shot)? {
+        let mtm = self.mtm();
+        let panel = NSSavePanel::savePanel(mtm);
+        self.ivars().save_panel.replace(Some(panel.clone()));
+        let result = export::save_from_panel(mtm, &panel, shot, || {
+            let Some(window) = self.session_window() else {
+                return false;
+            };
+            if let Err(error) = window.ivars().current_screen(mtm) {
+                eprintln!("RustSnap：已取消截图，{error}");
+                crate::app::end_session(mtm);
+                return false;
+            }
+            true
+        });
+        self.ivars().save_panel.take();
+        match result? {
             export::SaveResult::Cancelled => Ok(Outcome::KeepOpen),
             export::SaveResult::Saved => Ok(Outcome::Done),
         }
     }
 
+    fn session_window(&self) -> Option<Retained<Panel>> {
+        self.window()?.downcast().ok()
+    }
+
     fn handle(&self, action: Action) {
         let mtm = self.mtm();
+        let Some(window) = self.session_window() else {
+            return;
+        };
+        let screen = match window.ivars().current_screen(mtm) {
+            Ok(screen) => screen,
+            Err(error) => {
+                eprintln!("RustSnap：已取消截图，{error}");
+                return crate::app::end_session(mtm);
+            }
+        };
         self.ivars().export_error.take();
         let result = self.ivars().perform(
             action,
             |shot| clipboard::copy(mtm, shot),
             |shot| self.save(shot),
             |shot, pixels| {
-                let window = self.window().ok_or("截图窗口已关闭")?;
                 let bounds = self.bounds();
                 let rect = mapping(bounds, &self.ivars().image).logical_rect(pixels);
                 let local = self.convertRect_toView(view_rect(bounds, rect), None);
-                crate::pin::show(mtm, shot, window.convertRectToScreen(local))
+                crate::pin::show(
+                    mtm,
+                    shot,
+                    window.convertRectToScreen(local),
+                    screen.visibleFrame(),
+                )
             },
         );
+        // 保存框的嵌套事件循环可能已经取消了本次会话。
+        if self.session_window().is_none() {
+            return;
+        }
         match result {
             Ok(Outcome::Done) => return crate::app::end_session(mtm),
             Ok(Outcome::KeepOpen) => (),
@@ -550,10 +562,17 @@ define_class!(
     #[unsafe(super(NSPanel))]
     #[name = "RustSnapPanel"]
     #[thread_kind = MainThreadOnly]
+    #[ivars = Display]
     pub struct Panel;
     impl Panel {
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key(&self) -> bool { true }
+
+        #[unsafe(method(constrainFrameRect:toScreen:))]
+        fn constrain_frame(&self, frame: NSRect, _: Option<&NSScreen>) -> NSRect {
+            // 冻结画面需要覆盖完整屏幕，包括菜单栏和 Dock。
+            frame
+        }
 
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, _: Option<&objc2::runtime::AnyObject>) {
@@ -605,6 +624,22 @@ define_class!(
 );
 
 impl Panel {
+    pub fn dismiss(&self) {
+        let dialog = self
+            .contentView()
+            .and_then(|view| view.downcast::<FrozenView>().ok())
+            .and_then(|view| view.ivars().save_panel.take());
+        self.orderOut(None);
+        self.setContentView(None);
+        self.close();
+        if let Some(dialog) = dialog
+            && dialog.isVisible()
+        {
+            // SAFETY: nil 等同于没有按钮发送者，只取消本次截图的保存框。
+            unsafe { dialog.cancel(None) };
+        }
+    }
+
     fn editing_view(&self) -> Option<Retained<FrozenView>> {
         self.contentView()?
             .downcast::<FrozenView>()
@@ -623,29 +658,21 @@ impl Panel {
     }
 }
 
-pub fn create(mtm: MainThreadMarker, image: Frame) -> Result<Retained<Panel>, String> {
-    // screens 首项为菜单栏所在的主显示器，mainScreen 可能跟随键盘焦点。
-    let screen = NSScreen::screens(mtm)
-        .firstObject()
-        .ok_or("找不到主显示器")?;
-    let frame = screen.frame();
-    let pixels = screen.convertRectToBacking(frame).size;
-    crate::check_dimensions(
-        (
-            pixels.width.round() as usize,
-            pixels.height.round() as usize,
-        ),
-        (CGImage::width(Some(&image)), CGImage::height(Some(&image))),
-    )?;
-    let bounds = NSRect::new(NSPoint::ZERO, frame.size);
+pub fn create(
+    mtm: MainThreadMarker,
+    image: Frame,
+    display: Display,
+    screen: &NSScreen,
+) -> Retained<Panel> {
+    let bounds = NSRect::new(NSPoint::ZERO, display.frame.size);
     let view = FrozenView::alloc(mtm).set_ivars(Frozen::new(image));
     // SAFETY: 对两个子类调用对应父类的指定初始化方法，窗口生命周期由 Retained 管理。
     let view: Retained<FrozenView> = unsafe { msg_send![super(view), initWithFrame: bounds] };
-    let panel = Panel::alloc(mtm).set_ivars(());
+    let panel = Panel::alloc(mtm).set_ivars(display);
     let panel: Retained<Panel> = unsafe {
         msg_send![super(panel),
-        initWithContentRect: frame, styleMask: NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-        backing: NSBackingStoreType::Buffered, defer: false]
+        initWithContentRect: bounds, styleMask: NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+        backing: NSBackingStoreType::Buffered, defer: false, screen: screen]
     };
     unsafe { panel.setReleasedWhenClosed(false) };
     panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
@@ -659,8 +686,9 @@ pub fn create(mtm: MainThreadMarker, image: Frame) -> Result<Retained<Panel>, St
             | Behavior::IgnoresCycle,
     );
     panel.setLevel(NSScreenSaverWindowLevel);
+    panel.setFrame_display(display.frame, false);
     panel.setContentView(Some(&view));
-    Ok(panel)
+    panel
 }
 
 #[cfg(test)]

@@ -7,8 +7,7 @@ use block2::RcBlock;
 use objc2::{AnyThread, rc::autoreleasepool};
 use objc2_core_foundation::{CFRetained, Type};
 use objc2_core_graphics::{
-    CGDisplayCopyDisplayMode, CGDisplayMode, CGImage, CGMainDisplayID,
-    CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
+    CGDirectDisplayID, CGImage, CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
 };
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
@@ -16,13 +15,18 @@ use objc2_screen_capture_kit::{
     SCStreamErrorCode, SCStreamErrorDomain,
 };
 
-use crate::check_dimensions;
+use crate::display;
 
 const PERMISSION: &str = "缺少屏幕录制权限。请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制（屏幕录制）」中允许启动程序的终端或 IDE，重新打开它后再运行。";
 pub type Frame = CFRetained<CGImage>;
 type Outcome = Result<Frame, String>;
 
 pub fn main_display() -> Outcome {
+    let (id, pixels) = display::main_capture()?;
+    display_image(id, pixels)
+}
+
+pub fn display_image(id: CGDirectDisplayID, pixels: (usize, usize)) -> Outcome {
     if !objc2::available!(macos = 14.0) {
         return Err("需要 macOS 14 或更新版本".into());
     }
@@ -37,14 +41,14 @@ pub fn main_display() -> Outcome {
             autoreleasepool(|_| {
                 // SAFETY: ScreenCaptureKit 保证非空对象在本次回调期间有效。
                 let result = unsafe { callback_value(content, error, "枚举显示器") }
-                    .and_then(|content| request_image(content, tx.clone(), deadline));
+                    .and_then(|content| request_image(content, id, pixels, tx.clone(), deadline));
                 if let Err(err) = result {
                     let _ = tx.send(Err(err));
                 }
             });
         },
     );
-    // SAFETY: API 异步持有 block，闭包只捕获线程安全的发送端和截止时间。
+    // SAFETY: API 异步持有 block，闭包只捕获发送端、显示器参数和截止时间。
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&callback) };
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|err| format!("等待截图结果失败：{err}"))?
@@ -69,32 +73,22 @@ unsafe fn callback_value<'a, T>(
 
 fn request_image(
     content: &SCShareableContent,
+    id: CGDirectDisplayID,
+    (width, height): (usize, usize),
     tx: Sender<Outcome>,
     deadline: Instant,
 ) -> Result<(), String> {
-    let id = CGMainDisplayID();
     // SAFETY: 只在枚举回调内读取系统返回的 SCDisplay 对象。
     let displays = unsafe { content.displays() };
     let display = displays
         .iter()
         .find(|d| unsafe { d.displayID() } == id)
-        .ok_or_else(|| format!("可采集列表中找不到主显示器（ID {id}）"))?;
-    // SCDisplay.width/height 以点计，当前显示模式的 pixelWidth/Height 以像素计。
-    let mode = CGDisplayCopyDisplayMode(id).ok_or("无法读取主显示器模式")?;
-    let width = CGDisplayMode::pixel_width(Some(&mode));
-    let height = CGDisplayMode::pixel_height(Some(&mode));
-    if width == 0 || height == 0 {
-        return Err("主显示器像素尺寸无效".into());
-    }
-
+        .ok_or_else(|| format!("可采集列表中找不到目标显示器（ID {id}）"))?;
     let callback = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
         autoreleasepool(|_| {
             // SAFETY: 在回调有效期内 retain 不可变的 CGImage，绑定已实现 Send。
             let result = unsafe { callback_value(image, error, "截图") }.and_then(|image| {
-                check_dimensions(
-                    (width, height),
-                    (CGImage::width(Some(image)), CGImage::height(Some(image))),
-                )?;
+                display::check_dimensions((width, height), display::image_size(image))?;
                 Ok(image.retain())
             });
             let _ = tx.send(result);

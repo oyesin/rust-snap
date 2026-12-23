@@ -8,7 +8,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSBackingStoreType, NSBitmapImageRep, NSEvent, NSEventModifierFlags as Modifiers,
-    NSFloatingWindowLevel, NSGraphicsContext, NSMenu, NSPanel, NSScreen, NSView,
+    NSFloatingWindowLevel, NSGraphicsContext, NSMenu, NSPanel, NSSavePanel, NSView,
     NSWindowAnimationBehavior, NSWindowCollectionBehavior as Behavior, NSWindowStyleMask,
 };
 use objc2_core_graphics::{CGContext, CGImage};
@@ -139,7 +139,9 @@ define_class!(
         #[unsafe(method(savePin:))]
         fn save_pin(&self, _: &AnyObject) {
             let view = self.retain();
-            if let Err(error) = export::save_from_panel(self.mtm(), &view.ivars().shot) {
+            let mtm = self.mtm();
+            let panel = NSSavePanel::savePanel(mtm);
+            if let Err(error) = export::save_from_panel(mtm, &panel, &view.ivars().shot, || true) {
                 eprintln!("RustSnap：保存钉图失败：{error}");
             }
         }
@@ -184,11 +186,12 @@ fn placement(base: NSSize, current: NSRect, visible: NSRect, scale: f64) -> NSRe
     )
 }
 
-pub fn show(mtm: MainThreadMarker, shot: Screenshot, selection: NSRect) -> Result<(), String> {
-    let visible = NSScreen::screens(mtm)
-        .firstObject()
-        .ok_or("找不到主显示器")?
-        .visibleFrame();
+pub fn show(
+    mtm: MainThreadMarker,
+    shot: Screenshot,
+    selection: NSRect,
+    visible: NSRect,
+) -> Result<(), String> {
     let frame = placement(selection.size, selection, visible, 1.);
     // 从最终 PNG 解码，避免 CGImage 子图间接持有整张屏幕截图。
     let display =
@@ -267,6 +270,24 @@ mod tests {
             Modifiers::Function,
         ] {
             assert!(!closes_pin(true, 0x0d, command | extra, false));
+        }
+    }
+
+    #[test]
+    fn initial_pin_stays_inside_the_source_displays_visible_frame() {
+        for origin in [
+            NSPoint::new(-1920., -80.),
+            NSPoint::new(1728., 0.),
+            NSPoint::new(0., -1080.),
+        ] {
+            let visible = NSRect::new(origin, NSSize::new(1920., 1050.));
+            let selection = NSRect::new(
+                NSPoint::new(origin.x - 1., origin.y + 1000.),
+                NSSize::new(400., 300.),
+            );
+            let pin = placement(selection.size, selection, visible, 1.);
+            assert_eq!(pin.origin, NSPoint::new(origin.x, origin.y + 750.));
+            assert_eq!(pin.size, selection.size);
         }
     }
 

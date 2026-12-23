@@ -98,19 +98,24 @@ fn off_center_markers_match_drag_preview_final_preview_copy_and_saved_png() {
     autoreleasepool(|_| {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("markers.png");
-        // 按 AppKit 左下原点给出鼠标坐标。每支箭头都从 (240,180) 指向独立的靶心。
-        for (sx, sy, x, y) in [
-            (2., 2., 80, 60),     // TL
-            (1.25, 1.5, 400, 60), // TR
-            (1., 1., 80, 300),    // BL
-            (2., 2., 400, 300),   // BR
+        // 模拟位于主屏四侧的屏幕。每支箭头都从 (240,180) 指向独立的靶心。
+        for (origin, sx, sy, x, y) in [
+            (NSPoint::new(-320., 50.), 2., 2., 80, 60),    // TL
+            (NSPoint::new(1728., 0.), 1.25, 1.5, 400, 60), // TR
+            (NSPoint::new(-80., 1117.), 1., 1., 80, 300),  // BL
+            (NSPoint::new(0., -240.), 2., 2., 400, 300),   // BR
         ] {
             let frame = fixture();
             let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(640. / sx, 480. / sy));
+            let screen = NSRect::new(origin, bounds.size);
             let map = mapping(bounds, &frame.image);
             let input = |kind, px: isize, py: isize| {
-                let p = NSPoint::new(px as f64 / sx, (480 - py) as f64 / sy);
-                assert_eq!(frame.pointer(kind, logical_point(bounds, p), map), None);
+                let global =
+                    NSPoint::new(origin.x + px as f64 / sx, origin.y + (480 - py) as f64 / sy);
+                assert_eq!(
+                    frame.pointer(kind, logical_point(screen, global), map),
+                    None
+                );
             };
             input(Pointer::Down, 40, 30);
             input(Pointer::Drag, 440, 330);
@@ -776,6 +781,7 @@ fn textkit_mixed_lines_match_retina_preview_copy_and_file_and_clip() {
         let (frame, _, _) = canvas();
         let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(320., 240.));
         let map = mapping(bounds, &frame.image);
+        let screen = NSRect::new(NSPoint::new(-320., -240.), bounds.size);
         let before = preview(&frame, bounds);
         edit(&frame, map, Action::Tool(Tool::Text));
         for (x, y, size, color, content) in [
@@ -790,11 +796,11 @@ fn textkit_mixed_lines_match_retina_preview_copy_and_file_and_clip() {
             (10., 170., FontSize::Large, Color::Green, "Rust 截图工具"),
             (372., 269., FontSize::Large, Color::Red, "截图\n越界"),
         ] {
-            frame.pointer(
-                Pointer::Down,
-                Point::new((40. + x) / 2., (30. + y) / 2.),
-                map,
+            let global = NSPoint::new(
+                screen.origin.x + (40. + x) / 2.,
+                screen.origin.y + screen.size.height - (30. + y) / 2.,
             );
+            frame.pointer(Pointer::Down, logical_point(screen, global), map);
             edit(&frame, map, Action::FontSize(size));
             edit(&frame, map, Action::Color(color));
             frame.editor.borrow_mut().end_text(Some(content.into()));

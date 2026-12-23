@@ -8,7 +8,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use crate::{
     capture::Frame,
-    check_dimensions,
+    display::check_dimensions,
     editor::annotation::{Annotation, Redaction, StrokeStyle},
     geometry::{PixelRect, Point, Rect},
 };

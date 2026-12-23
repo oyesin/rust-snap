@@ -1,6 +1,7 @@
 mod app;
 mod capture;
 mod clipboard;
+mod display;
 mod editor;
 mod export;
 mod geometry;
@@ -15,19 +16,6 @@ mod toolbar;
 use std::{path::Path, process::ExitCode};
 
 use export::{conflict, save_no_clobber};
-
-fn check_dimensions(expected: (usize, usize), actual: (usize, usize)) -> Result<(), String> {
-    if expected.0 == 0 || expected.1 == 0 {
-        return Err("主显示器像素尺寸无效".into());
-    }
-    if actual != expected {
-        return Err(format!(
-            "截图尺寸不符，期望 {}×{}，实际 {}×{}",
-            expected.0, expected.1, actual.0, actual.1
-        ));
-    }
-    Ok(())
-}
 
 fn run() -> Result<(), String> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--app")) {
@@ -59,7 +47,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_dimensions, export::Screenshot, save_no_clobber};
+    use super::{export::Screenshot, save_no_clobber};
 
     #[test]
     fn save_refuses_to_replace_an_existing_file() {
@@ -77,21 +65,5 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         assert!(result.unwrap_err().contains("已存在"));
         assert_eq!(contents, [1, 2, 3]);
-    }
-
-    #[test]
-    fn accepts_full_pixel_size() {
-        assert!(check_dimensions((3840, 2160), (3840, 2160)).is_ok());
-    }
-
-    #[test]
-    fn rejects_logical_size_and_wrong_height() {
-        assert!(check_dimensions((3840, 2160), (1920, 1080)).is_err());
-        assert!(check_dimensions((3840, 2160), (3840, 1080)).is_err());
-    }
-
-    #[test]
-    fn rejects_empty_mode() {
-        assert!(check_dimensions((0, 2160), (0, 2160)).is_err());
     }
 }

@@ -1,5 +1,6 @@
 use crate::{
     capture,
+    display::Display,
     hotkey::HotKey,
     overlay::{self, Panel},
 };
@@ -11,17 +12,25 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSMenu, NSStatusBar, NSVariableStatusItemLength,
+    NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDidChangeScreenParametersNotification, NSMenu, NSStatusBar,
+    NSVariableStatusItemLength,
 };
-use objc2_foundation::{NSObject, ns_string};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject, ns_string};
 use std::cell::RefCell;
 
 #[derive(Default)]
 enum State<T> {
     #[default]
     Idle,
-    Capturing(u64),
-    OverlayVisible(T),
+    Capturing {
+        id: u64,
+        display: Display,
+    },
+    OverlayVisible {
+        window: T,
+        display: Display,
+    },
 }
 
 #[derive(Default)]
@@ -31,29 +40,50 @@ struct Session<T> {
 }
 
 impl<T> Session<T> {
-    fn begin(&mut self) -> Option<u64> {
+    fn begin(&mut self, display: Display) -> Option<u64> {
         if !matches!(self.state, State::Idle) {
             return None;
         }
         self.serial += 1;
-        self.state = State::Capturing(self.serial);
+        self.state = State::Capturing {
+            id: self.serial,
+            display,
+        };
         Some(self.serial)
     }
 
-    fn pending(&self, id: u64) -> bool {
-        matches!(self.state, State::Capturing(current) if current == id)
+    fn pending(&self, id: u64) -> Option<Display> {
+        match self.state {
+            State::Capturing {
+                id: current,
+                display,
+            } if current == id => Some(display),
+            _ => None,
+        }
+    }
+
+    fn target(&self) -> Option<Display> {
+        match self.state {
+            State::Idle => None,
+            State::Capturing { display, .. } | State::OverlayVisible { display, .. } => {
+                Some(display)
+            }
+        }
     }
 
     fn complete(&mut self, id: u64, result: Result<T, String>) -> Result<Option<T>, String>
     where
         T: Clone,
     {
-        if !self.pending(id) {
+        let Some(display) = self.pending(id) else {
             return Ok(None);
-        }
+        };
         match result {
             Ok(window) => {
-                self.state = State::OverlayVisible(window.clone());
+                self.state = State::OverlayVisible {
+                    window: window.clone(),
+                    display,
+                };
                 Ok(Some(window))
             }
             Err(error) => {
@@ -65,7 +95,7 @@ impl<T> Session<T> {
 
     fn reset(&mut self) -> Option<T> {
         match std::mem::take(&mut self.state) {
-            State::OverlayVisible(window) => Some(window),
+            State::OverlayVisible { window, .. } => Some(window),
             _ => None,
         }
     }
@@ -77,12 +107,22 @@ thread_local! {
 }
 
 pub fn start(mtm: MainThreadMarker) {
-    let Some(id) = SESSION.with_borrow_mut(Session::begin) else {
+    if SESSION.with_borrow(|session| session.target().is_some()) {
+        return;
+    }
+    let display = match Display::under_pointer(mtm) {
+        Ok(display) => display,
+        Err(error) => {
+            eprintln!("RustSnap：{error}");
+            return;
+        }
+    };
+    let Some(id) = SESSION.with_borrow_mut(|session| session.begin(display)) else {
         return;
     };
     // ScreenCaptureKit 的异步结果由工作线程等待，主线程仍能处理退出。
     let task = std::thread::Builder::new().spawn(move || {
-        let result = autoreleasepool(|_| capture::main_display());
+        let result = autoreleasepool(|_| capture::display_image(display.id, display.pixels));
         DispatchQueue::main().exec_async(move || {
             finish(MainThreadMarker::new().unwrap(), id, result);
         });
@@ -93,10 +133,15 @@ pub fn start(mtm: MainThreadMarker) {
 }
 
 fn finish(mtm: MainThreadMarker, id: u64, result: Result<capture::Frame, String>) {
-    if !SESSION.with_borrow(|session| session.pending(id)) {
+    let Some(display) = SESSION.with_borrow(|session| session.pending(id)) else {
         return;
-    }
-    let result = result.and_then(|image| overlay::create(mtm, image));
+    };
+    let result = result.and_then(|image| {
+        let screen = display.current_screen(mtm)?;
+        let window = overlay::create(mtm, image, display, &screen);
+        display.current_screen(mtm)?;
+        Ok(window)
+    });
     // AppKit 可能重入，创建及显示窗口时不持有 RefCell 借用。
     match SESSION.with_borrow_mut(|session| session.complete(id, result)) {
         Ok(Some(window)) => window.makeKeyAndOrderFront(None),
@@ -107,9 +152,7 @@ fn finish(mtm: MainThreadMarker, id: u64, result: Result<capture::Frame, String>
 
 pub fn end_session(_: MainThreadMarker) {
     if let Some(window) = SESSION.with_borrow_mut(Session::reset) {
-        window.orderOut(None);
-        window.setContentView(None);
-        window.close();
+        window.dismiss();
     }
 }
 
@@ -122,6 +165,16 @@ define_class!(
     impl Actions {
         #[unsafe(method(capture:))]
         fn capture(&self, _: &AnyObject) { start(self.mtm()); }
+
+        #[unsafe(method(screenParametersChanged:))]
+        fn screen_parameters_changed(&self, _: &NSNotification) {
+            if let Some(display) = SESSION.with_borrow(Session::target)
+                && let Err(error) = display.current_screen(self.mtm())
+            {
+                end_session(self.mtm());
+                eprintln!("RustSnap：已取消截图，{error}");
+            }
+        }
 
         #[unsafe(method(quit:))]
         fn quit(&self, _: &AnyObject) {
@@ -161,7 +214,18 @@ pub fn run() -> Result<(), String> {
         }
         status.setMenu(Some(&menu));
         HOTKEY.set(Some(HotKey::register(mtm)?));
+        let notifications = NSNotificationCenter::defaultCenter();
+        // SAFETY: 该 AppKit 通知在主线程分派，选择子接收一个通知对象。
+        unsafe {
+            notifications.addObserver_selector_name_object(
+                &actions,
+                sel!(screenParametersChanged:),
+                Some(NSApplicationDidChangeScreenParametersNotification),
+                Some(&app),
+            );
+        }
         app.run();
+        unsafe { notifications.removeObserver(&actions) };
         HOTKEY.take();
         end_session(mtm);
         crate::pin::PinManager::close_all();
@@ -172,17 +236,29 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    fn display(id: u32) -> Display {
+        Display {
+            id,
+            frame: NSRect::new(NSPoint::new(-1920., 0.), NSSize::new(1920., 1080.)),
+            pixels: (3840, 2160),
+            backing_scale: 2.,
+        }
+    }
 
     #[test]
     fn repeated_sessions_block_duplicates_and_release_overlay() {
         let mut session = Session::<usize>::default();
         for i in 0..10 {
-            let id = session.begin().unwrap();
-            assert!(session.begin().is_none());
-            assert!(session.pending(id));
+            let target = display(42 + i as u32);
+            let id = session.begin(target).unwrap();
+            assert!(session.begin(display(900)).is_none());
+            assert_eq!(session.pending(id), Some(target));
             assert_eq!(session.complete(id, Ok(i)), Ok(Some(i)));
-            assert!(!session.pending(id));
-            assert!(session.begin().is_none());
+            assert_eq!(session.pending(id), None);
+            assert_eq!(session.target(), Some(target));
+            assert!(session.begin(display(900)).is_none());
             assert_eq!(session.reset(), Some(i));
         }
     }
@@ -190,20 +266,20 @@ mod tests {
     #[test]
     fn cancelled_capture_cannot_replace_next_session() {
         let mut session = Session::<()>::default();
-        let old = session.begin().unwrap();
+        let old = session.begin(display(42)).unwrap();
         assert!(session.reset().is_none());
-        assert!(!session.pending(old));
-        let new = session.begin().unwrap();
-        assert!(!session.pending(old));
+        assert_eq!(session.pending(old), None);
+        let new = session.begin(display(7)).unwrap();
+        assert_eq!(session.pending(old), None);
         assert_eq!(session.complete(old, Ok(())), Ok(None));
-        assert!(session.pending(new));
+        assert_eq!(session.pending(new), Some(display(7)));
     }
 
     #[test]
     fn failed_capture_allows_retry() {
         let mut session = Session::<()>::default();
-        let id = session.begin().unwrap();
+        let id = session.begin(display(42)).unwrap();
         assert!(session.complete(id, Err("failed".into())).is_err());
-        assert!(session.begin().is_some());
+        assert!(session.begin(display(42)).is_some());
     }
 }

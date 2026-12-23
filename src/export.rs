@@ -89,8 +89,7 @@ fn default_name() -> Retained<NSString> {
     formatter.stringFromDate(&NSDate::date())
 }
 
-fn choose_path(mtm: MainThreadMarker) -> Result<Option<PathBuf>, String> {
-    let panel = NSSavePanel::savePanel(mtm);
+fn choose_path(panel: &NSSavePanel) -> Result<Option<PathBuf>, String> {
     // SAFETY: macOS 14+ 提供全局不可变的 PNG 类型。
     panel.setAllowedContentTypes(&NSArray::from_slice(&[unsafe { UTTypePNG }]));
     panel.setAllowsOtherFileTypes(false);
@@ -117,13 +116,25 @@ pub enum SaveResult {
     Saved,
 }
 
-pub fn save_from_panel(mtm: MainThreadMarker, shot: &Screenshot) -> Result<SaveResult, String> {
+pub fn save_from_panel(
+    mtm: MainThreadMarker,
+    panel: &NSSavePanel,
+    shot: &Screenshot,
+    is_current: impl Fn() -> bool,
+) -> Result<SaveResult, String> {
     let app = NSApplication::sharedApplication(mtm);
     let was_active = app.isActive();
     app.activate();
-    let path = choose_path(mtm);
+    let path = if is_current() {
+        choose_path(panel)
+    } else {
+        Ok(None)
+    };
     if !was_active && app.isActive() {
         app.deactivate();
+    }
+    if !is_current() {
+        return Ok(SaveResult::Cancelled);
     }
     // NSSavePanel 已完成同名确认。路径不离开本次调用，重试必须重新选取。
     save_selected(path?.as_deref(), shot)
