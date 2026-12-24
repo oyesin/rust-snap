@@ -1547,3 +1547,75 @@ fn fullscreen_candidate_uses_only_the_session_display_with_mixed_scale_neighbors
         }
     });
 }
+
+#[test]
+fn double_click_copies_selection_without_adding_a_brush_dot() {
+    autoreleasepool(|_| {
+        let frame = fixture();
+        let map = mapping(
+            NSRect::new(NSPoint::ZERO, NSSize::new(640., 480.)),
+            &frame.image,
+        );
+        frame.selection.set(Selection::Selected(CROP));
+        let at = Point::new(180., 140.);
+        for brush in [false, true] {
+            if brush {
+                frame.editor.borrow_mut().select_tool(Tool::Freehand);
+                let dot = Point::new(100., 100.);
+                frame.mouse_down(1, dot, map);
+                frame.pointer(Pointer::Up, dot, map);
+            }
+            let expected = copy_bytes(&frame);
+            assert_eq!(frame.mouse_down(1, at, map), None);
+            assert_eq!(frame.pointer(Pointer::Up, at, map), None);
+            let action = frame.mouse_down(2, at, map).unwrap();
+            assert_eq!(action, Action::Copy);
+            assert_eq!(
+                frame.perform(
+                    action,
+                    |_| Err("写入失败".into()),
+                    |_| unreachable!(),
+                    |_, _| unreachable!()
+                ),
+                Err("写入失败".into())
+            );
+            assert_eq!(frame.selection.get(), Selection::Selected(CROP));
+            assert_eq!(
+                frame.perform(
+                    action,
+                    |shot| {
+                        assert_eq!(shot.png, expected);
+                        Ok(())
+                    },
+                    |_| unreachable!(),
+                    |_, _| unreachable!()
+                ),
+                Ok(Outcome::Done)
+            );
+        }
+    });
+}
+
+#[test]
+fn double_click_outside_selection_or_on_toolbar_does_not_copy() {
+    autoreleasepool(|_| {
+        let frame = fixture();
+        let map = mapping(
+            NSRect::new(NSPoint::ZERO, NSSize::new(640., 480.)),
+            &frame.image,
+        );
+        frame.selection.set(Selection::Selected(CROP));
+        assert_eq!(frame.mouse_down(2, Point::new(5., 5.), map), None);
+        frame.selection.set(Selection::Selected(PixelRect {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 480,
+        }));
+        let button = &frame.toolbar(map).unwrap().buttons()[0];
+        let r = button.rect;
+        let at = Point::new((r.left + r.right) / 2., (r.top + r.bottom) / 2.);
+        assert_eq!(frame.mouse_down(2, at, map), None);
+        assert_eq!(frame.pointer(Pointer::Up, at, map), Some(button.action));
+    });
+}

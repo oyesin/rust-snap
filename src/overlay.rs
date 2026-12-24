@@ -36,6 +36,7 @@ struct Frozen {
     preview_base: RefCell<Option<PreviewBase>>,
     input: RefCell<Option<input::Input>>,
     pressed: Cell<Option<Action>>,
+    click_revision: Cell<Option<usize>>,
     cursor: Cell<Option<Point>>,
     export_error: RefCell<Option<String>>,
     save_panel: RefCell<Option<Retained<NSSavePanel>>>,
@@ -87,6 +88,7 @@ impl Frozen {
             preview_base: RefCell::default(),
             input: RefCell::default(),
             pressed: Cell::default(),
+            click_revision: Cell::default(),
             cursor: Cell::default(),
             export_error: RefCell::default(),
             save_panel: RefCell::default(),
@@ -162,7 +164,34 @@ impl Frozen {
         }
     }
 
+    fn mouse_down(&self, clicks: isize, point: Point, map: PixelMapping) -> Option<Action> {
+        let first = self.click_revision.take();
+        if let Selection::Selected(rect) = self.selection.get()
+            && map.logical_rect(rect).contains(point)
+            && !self
+                .toolbar(map)
+                .is_some_and(|bar| bar.rect.contains(point))
+            && self.editor.borrow().text_position().is_none()
+        {
+            let mut editor = self.editor.borrow_mut();
+            if clicks == 2 {
+                // 画笔单击会提交圆点。只撤销本次双击第一下生成的点，保留拖画的笔迹。
+                if first.is_some_and(|revision| editor.revision() == revision + 1)
+                    && matches!(editor.annotations().last(), Some(Annotation::Freehand { points, .. }) if points.len() == 1)
+                {
+                    editor.undo();
+                }
+                return Some(Action::Copy);
+            }
+            self.click_revision.set(Some(editor.revision()));
+        }
+        self.pointer(Pointer::Down, point, map)
+    }
+
     fn pointer(&self, event: Pointer, point: Point, map: PixelMapping) -> Option<Action> {
+        if event == Pointer::Drag {
+            self.click_revision.set(None);
+        }
         self.cursor.set(Some(point));
         let hit = || self.toolbar(map).and_then(|bar| bar.hit(point));
         if event == Pointer::Down {
@@ -446,7 +475,12 @@ impl FrozenView {
         let had_error = frozen.export_error.take().is_some();
         let map = mapping(bounds, &frozen.image);
         let previous = frozen.redaction_draft();
-        if let Some(action) = frozen.pointer(kind, logical_point(bounds, point), map) {
+        let point = logical_point(bounds, point);
+        let action = match kind {
+            Pointer::Down => frozen.mouse_down(event.clickCount(), point, map),
+            Pointer::Drag | Pointer::Up => frozen.pointer(kind, point, map),
+        };
+        if let Some(action) = action {
             // 保存框可能重入 AppKit，关闭会话也会卸载视图，处理完成前保留接收者。
             self.retain().handle(action);
         } else {

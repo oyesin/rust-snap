@@ -108,7 +108,11 @@ define_class!(
         }
 
         #[unsafe(method(mouseDown:))]
-        fn drag(&self, event: &NSEvent) {
+        fn mouse_down(&self, event: &NSEvent) {
+            if event.clickCount() == 2 {
+                self.retain().copy_image(true);
+                return;
+            }
             if let Some(window) = self.window() {
                 window.makeKeyWindow();
                 window.performWindowDragWithEvent(event);
@@ -131,9 +135,7 @@ define_class!(
 
         #[unsafe(method(copyPin:))]
         fn copy_pin(&self, _: &AnyObject) {
-            if let Err(error) = clipboard::copy(self.mtm(), &self.ivars().shot) {
-                eprintln!("RustSnap：复制钉图失败：{error}");
-            }
+            self.copy_image(false);
         }
 
         #[unsafe(method(savePin:))]
@@ -153,6 +155,20 @@ define_class!(
         }
     }
 );
+
+impl PinView {
+    fn copy_image(&self, close_on_success: bool) {
+        match clipboard::copy(self.mtm(), &self.ivars().shot) {
+            Ok(()) if close_on_success => {
+                if let Some(window) = self.window() {
+                    window.close();
+                }
+            }
+            Ok(()) => (),
+            Err(error) => eprintln!("RustSnap：复制钉图失败：{error}"),
+        }
+    }
+}
 
 // 按初始逻辑宽高计算每次缩放，避免累积窗口边界取整误差。
 fn placement(base: NSSize, current: NSRect, visible: NSRect, scale: f64) -> NSRect {
