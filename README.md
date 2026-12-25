@@ -12,6 +12,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/oyesin/rust-snap/releases">下载</a> ·
   <a href="#安装">安装</a> ·
   <a href="#使用">使用</a> ·
   <a href="#开发">开发</a>
